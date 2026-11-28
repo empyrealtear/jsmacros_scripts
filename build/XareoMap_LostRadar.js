@@ -14,6 +14,10 @@
 // 更新内容: v1.9 修复ALI缓存路径异常，添加预览战利品模式切换按钮，优化建筑注册提示条件
 // 更新内容: v1.9.1 修复进存档前服务先触发脚本导致的异常，修复切换存档标记缓存未同步切换的问题
 // 更新内容: v1.9.2 高亮/战利品模式开关持久化到 visited 存储文件
+// 更新内容: v1.9.3 添加全局正则过滤项
+
+/** 正则过滤 */
+const NAME_FILTER = null
 
 const scriptName = file.getName().replace(/\.(js|ts)$/, '')
 const _session = `${scriptName}:session`
@@ -967,7 +971,7 @@ const utils = {
     /** @returns {string?} "cx,cz" 获取玩家当前所在区块 key */
     getChunkKey() {
         let c = Player.getPlayer()?.getChunk();
-        return c ? `${c.getChunkX()},${c.getChunkZ()}`: null
+        return c ? `${c.getChunkX()},${c.getChunkZ()}` : null
     },
     /** @returns {string} 国际化翻译 */
     transkey(key) { return Chat.createTextHelperFromTranslationKey(key).getString().trim() },
@@ -1035,9 +1039,13 @@ const DCAdvancement = {
                 this.map[v.replace(/\:.*\//, ':')] = v
     },
     isDone(buildid) {
-        Object.keys(this.map).length == 0 && this.loads()
-        let id = this.map[`${buildid}`.split('/')[0]]
-        return id && this.manager()?.getAdvancementProgress(id).isDone()
+        try {
+            Object.keys(this.map).length == 0 && this.loads()
+            let id = this.map[`${buildid}`.split('/')[0]]
+            return id && this.manager()?.getAdvancementProgress(id)?.isDone()
+        } catch {
+            return false
+        }
     }
 }
 /** JEI ALI战利品信息 */
@@ -1491,6 +1499,8 @@ class RadarMarker {
                 if (!entry) continue
                 let st = this.stateOf(entry, cx, cz, dim)
                 if (!st) continue
+                if (NAME_FILTER && !NAME_FILTER.test(utils.transkey(entry.translatableKey())))
+                    continue
                 want.set(k, { entry, isLarge: st.isLarge, state: st.state, level: st.level, temp: st.temp })
             }
         }

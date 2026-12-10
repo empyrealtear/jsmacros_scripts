@@ -41,4 +41,5 @@
 - 自然指南针自定义搜索中心（forge1.20.1）: [NaturesCompass.js](./build/NaturesCompass.js)
 - Baritone路径规划渲染: [BaritoneRender.js](./build/BaritoneRender.js)
 - 潮汐自动钓鱼: [TideFishMinigame.js](./build/TideFishMinigame.js)
+- 捕星者自动钓鱼: [StarCatcherAutofish.js](./build/StarCatcherAutofish.js)
 - 星露谷插件自动钓鱼: [CustomFishing.js](./build/CustomFishing.js)、[ResourceParse_CustomFishing.js](./build/ResourceParse_CustomFishing.js)

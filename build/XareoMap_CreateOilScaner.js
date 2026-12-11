@@ -794,7 +794,7 @@ class OilMarker {
             const k = `${cx} ${cz}`
             if (!(k in chunkMap)) continue
             const oil = chunkMap[k]
-            if (oil <= 0) continue
+            if (oil?.amount <= 0 || oil?.tag == 'none') continue
             want.set(`${cx},${cz}`, { oil, state: OilMarkerState.stateOf(oil, base, max) })
         }
 

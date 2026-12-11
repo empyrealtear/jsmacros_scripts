@@ -6,7 +6,7 @@
 // 更新内容: v1.1 调整缓存格式，油田关键参数也一同保存
 // 更新内容: v1.2 添加地图渲染管线，统一存储到存档目录下
 // 更新内容: v1.3 在服务器中可以自己填入种子，依照已记录地图的群系计算油田
-// 更新内容: v1.4 自动记录原油探测器结果
+// 更新内容: v1.4 自动记录原油探测器结果，自动使用副手原油探测器
 
 /**
  * @type {number} 自定义种子，末尾要带n，防止长种子精度损失，例如：123456789123456789n
@@ -884,12 +884,12 @@ class OilMarker {
                             `§8Alt+左键 扫描周边区域`
                         ]
                     } else {
-                        let {amount, tag} = oil
+                        let { amount, tag } = oil
                         let label = OilMarkerState[tag]?.label
                         lines = [
                             `§e油田 §7(${state.label})`,
                             `§7区块: §f${cx}, ${cz}`,
-                            `§7储量: ${amount == null ? '§c未扫描': `§a${amount.toLocaleString()} mB`}`,
+                            `§7储量: ${amount == null ? '§c未扫描' : `§a${amount.toLocaleString()} mB`}`,
                             `§7校验: ${label == null ? '§c未校验' : '§a' + label}`,
                             `§8Alt+H键 显示/隐藏标记`
                         ]
@@ -1377,7 +1377,7 @@ let marker = null
 /** @type {EventBus?} */
 let bus = null
 /** @type {string?} */
-let last_player_key = null
+let latest_key = null
 /** @type {string?} */
 let screen_listener = null
 /** @type {string?} */
@@ -1495,12 +1495,6 @@ function getCurrentCenter() {
     return { cx: chunk.getChunkX(), cz: chunk.getChunkZ() }
 }
 
-/** @returns {string?} */
-function getPlayerChunkKey() {
-    const chunk = Player.getPlayer()?.getChunk()
-    return chunk ? `${chunk.getChunkX()},${chunk.getChunkZ()}` : null
-}
-
 /** @param {number} cx @param {number} cz */
 function startScan(cx, cz) {
     if (scanning) return
@@ -1540,7 +1534,6 @@ function teardown() {
     if (marker) { marker.clear(); marker = null }
     if (overlay) { overlay.unregister(); overlay = null }
     bus?.stop()
-    Hud.clearDraw2Ds()
 }
 
 try {
@@ -1557,6 +1550,7 @@ try {
 if (isEnabled()) {
     main()
     let listenters = []
+    let oil_scanner_used = false
     listenters.push(JsMacros.on('RecvPacket', JavaWrapper.methodToJava((event) => {
         if (event.type == 'OverlayMessageS2CPacket') {
             try {
@@ -1569,21 +1563,28 @@ if (isEnabled()) {
                         OilStore.set(pos.getX(), pos.getY(),
                             key.replace('createdieselgenerators.actionbar.oil_scanner.oil_', ''))
                         OilStore.save()
+                        oil_scanner_used = false
                     }
                 }
             } catch { }
         }
     })))
+
     _listener.step = 5
     _listener.on(() => {
         if (scanning) return
-        const playerKey = getPlayerChunkKey()
-        if (playerKey != null && playerKey !== last_player_key) {
-            last_player_key = playerKey
-            if (!onMapScreen) {
-                const [pcx, pcz] = playerKey.split(',').map(Number)
-                marker?.updateNearestMask(pcx, pcz)
-            }
+        let chunk = Player.getPlayer()?.getChunkPos()
+        if (!chunk) return
+        let key = `${chunk.getX()} ${chunk.getY()}`
+        if (!oil_scanner_used && !OilStore.data?.dimensions?.[OilStore.getDimension()]?.[key]?.tag
+            && Player.getPlayer().getOffHand().getItemId() == 'createdieselgenerators:oil_scanner') {
+            Player.getInteractionManager().interactItem(true)
+            oil_scanner_used = true
+        }
+        if (key != null && key !== latest_key) {
+            latest_key = key
+            if (!onMapScreen)
+                marker?.updateNearestMask(chunk.getX(), chunk.getY())
         }
     }).offHandle = () => {
         listenters.forEach(v => JsMacros.off(v))

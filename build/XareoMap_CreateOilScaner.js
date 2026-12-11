@@ -6,7 +6,7 @@
 // 更新内容: v1.1 调整缓存格式，油田关键参数也一同保存
 // 更新内容: v1.2 添加地图渲染管线，统一存储到存档目录下
 // 更新内容: v1.3 在服务器中可以自己填入种子，依照已记录地图的群系计算油田
-// 更新内容: v1.3.1 兼容公测版的xaero地图模组
+// 更新内容: v1.4 自动记录原油探测器结果
 
 /**
  * @type {number} 自定义种子，末尾要带n，防止长种子精度损失，例如：123456789123456789n
@@ -694,12 +694,11 @@ class XaeroOverlayManager {
 
 /** 油田标记状态（按油量分档 + 未扫描） */
 const OilMarkerState = {
-    LOW: { color: 0x44FF44, texture: null, label: '<25%' },
-    MID: { color: 0xFFFF44, texture: null, label: '<50%' },
-    HIGH: { color: 0xFF8844, texture: null, label: '<75%' },
-    FULL: { color: 0xFF4444, texture: null, label: '<100%' },
-    INFINITE: { color: 0xFF00FF, texture: null, label: '≥100%' },
-    UNKNOWN: { color: 0xdedede, texture: null, label: '未扫描' },
+    none: { color: 0x44FF44, texture: null, label: '无油' },
+    low: { color: 0xFFFF44, texture: null, label: '些许', },
+    high: { color: 0xFF8844, texture: null, label: '大量' },
+    bottomless: { color: 0xFF00FF, texture: null, label: '无限' },
+    unknown: { color: 0xdedede, texture: null, label: '未扫描' },
     /** 预创建所有标记纹理 */
     init() {
         for (const [name, state] of Object.entries(this)) {
@@ -710,14 +709,14 @@ const OilMarkerState = {
                     .fillRect(1, 1, 14, 14)
                     .setGraphicsColor(state.color)
 
-                if (name == 'INFINITE')
+                if (name == 'bottomless')
                     for (let i = 2; i <= 6; i += 1) {
                         let len = 15 - i * 2
                         state.texture
                             .setGraphicsColor(state.color).drawRoundRect(i, i, len, len, 8, 8)
                             .setXorMode(0x000000).drawRect(i + 1, i + 1, len - 2, len - 2)
                     }
-                else if (name == 'UNKNOWN')
+                else if (name == 'unkonw')
                     state.texture.fillRect(2, 2, 12, 12)
                 else
                     state.texture.drawRect(3, 3, 9, 9)
@@ -730,16 +729,17 @@ const OilMarkerState = {
     /**
      * 油量 → 档位
      * @param {number} oil 油量 mB
+     * @param {number} base 油量起点
      * @param {number} max 100% 阈值
      * @returns {OilMarkerStateDef}
      */
-    stateOf(oil, max) {
-        if (oil >= 2147483647) return this.INFINITE
-        const ratio = oil / max
-        if (ratio < 0.25) return this.LOW
-        if (ratio < 0.50) return this.MID
-        if (ratio < 0.75) return this.HIGH
-        return this.FULL
+    stateOf(oil, base, max) {
+        let { amount, tag } = oil
+        if (tag) return this[tag]
+        if (amount >= max) return this.bottomless
+        if (amount <= 0) return this.none
+        if (amount >= (base + max) / 2) return this.high
+        return this.low
     }
 }
 
@@ -783,6 +783,7 @@ class OilMarker {
 
         const dim = this.store.getDimension()
         const chunkMap = this.store.data.dimensions[dim] ?? {}
+        const base = CDGConfig.OIL_CHUNK_THRESHOLD.get()
         const max = CDGConfig.OIL_CHUNK_INFINITE_THRESHOLD.get()
 
         // 1. 有油区块
@@ -794,7 +795,7 @@ class OilMarker {
             if (!(k in chunkMap)) continue
             const oil = chunkMap[k]
             if (oil <= 0) continue
-            want.set(`${cx},${cz}`, { oil, state: OilMarkerState.stateOf(oil, max) })
+            want.set(`${cx},${cz}`, { oil, state: OilMarkerState.stateOf(oil, base, max) })
         }
 
         // 2. 未扫描遮罩
@@ -836,8 +837,8 @@ class OilMarker {
         for (const k of wantUnknown) {
             if (this.elements.has(k)) continue
             const [cx, cz] = k.split(',').map(Number)
-            const el = this.overlay.addElement(cx, cz, OilMarkerState.UNKNOWN.color, 16, false,
-                this.makeRender(OilMarkerState.UNKNOWN, -1, cx, cz))
+            const el = this.overlay.addElement(cx, cz, OilMarkerState.unknown.color, 16, false,
+                this.makeRender(OilMarkerState.unknown, -1, cx, cz))
             this.elements.set(k, el)
             this.unknownKeys.add(k)
         }
@@ -863,7 +864,7 @@ class OilMarker {
                     || (OilMarker.Settings?.getLockNorth && OilMarker.Settings.getLockNorth(mapSize / 2, shape))
                 const half = (e.size / 2) * scale
                 const deg = isWorldMap || isLocked ? 0 : -90 - (Player.getPlayer().getYaw() ?? 0)
-                const isUnknown = (state === OilMarkerState.UNKNOWN)
+                const isUnknown = (state === OilMarkerState.unknown)
                 const alpha = isUnknown ? 80 : (isWorldMap ? 200 : 180)
                 const img = self.d2d.imageBuilder()
                     .fromCustomImage(tex).alpha(alpha)
@@ -878,16 +879,22 @@ class OilMarker {
                     if (isUnknown) {
                         lines = [
                             `§7区块: §f${cx}, ${cz}`,
-                            `§7状态: §c未扫描`,
-                            `§8Alt+左键 扫描此区域`,
+                            `§7储量: §c未扫描`,
+                            `§8Alt+H键 显示/隐藏标记`,
+                            `§8Alt+左键 扫描周边区域`
                         ]
                     } else {
-                        const oilText = oil >= 2147483647 ? '无限' : `${oil.toLocaleString()} mB`
+                        let {amount, tag} = oil
+                        let label = OilMarkerState[tag]?.label
                         lines = [
                             `§e油田 §7(${state.label})`,
                             `§7区块: §f${cx}, ${cz}`,
-                            `§7储量: §a${oilText}`,
+                            `§7储量: ${amount == null ? '§c未扫描': `§a${amount.toLocaleString()} mB`}`,
+                            `§7校验: ${label == null ? '§c未校验' : '§a' + label}`,
+                            `§8Alt+H键 显示/隐藏标记`
                         ]
+                        if (!amount)
+                            lines.push(`§8Alt+左键 扫描周边区域`)
                     }
                     const components = XaeroOverlayManager.toToolTipComponents(lines)
                     XaeroOverlayManager.renderToolTip(graphics, Hud.getMouseX() | 0, Hud.getMouseY() | 0, components)
@@ -1169,11 +1176,12 @@ const OilStore = {
         const dim = this.getDimension()
         return this.data.dimensions[dim]?.[this.key(x, z)]
     },
-    /** @param {number} x @param {number} z @param {number} oil */
+    /** @param {number} x @param {number} z @param {number|string} oil */
     set(x, z, oil) {
         const dim = this.getDimension()
         if (!this.data.dimensions[dim]) this.data.dimensions[dim] = {}
-        this.data.dimensions[dim][this.key(x, z)] = oil
+        let data = this.data.dimensions[dim][this.key(x, z)]
+        this.data.dimensions[dim][this.key(x, z)] = { ...(data ?? {}), [typeof oil == 'string' ? 'tag' : 'amount']: oil }
     },
     /** 保存缓存 */
     save() {
@@ -1328,7 +1336,7 @@ const CDGOil = {
     },
     /** @param {number} x @param {number} z @param {(isNew:boolean, isCached:boolean)=>void} onChunk */
     processChunk(x, z, onChunk) {
-        if (OilStore.has(x, z)) { onChunk(false, true); return }
+        if (OilStore.has(x, z) && OilStore.get(x, z)?.amount) { onChunk(false, true); return }
         const oil = this.getOilSmart(x, z)
         if (oil >= 0) OilStore.set(x, z, oil)
         onChunk(true, false)
@@ -1545,8 +1553,27 @@ try {
     toggleEnabled(true)
 } catch { toggleEnabled() }
 
+
 if (isEnabled()) {
     main()
+    let listenters = []
+    listenters.push(JsMacros.on('RecvPacket', JavaWrapper.methodToJava((event) => {
+        if (event.type == 'OverlayMessageS2CPacket') {
+            try {
+                let comp = new DeobfRef(event.packet).get('text', 'field_29142', 'message', 'f_179199_')
+                let text = JavaUtils.getHelperFromRaw(comp)
+                if (text) {
+                    let key = JSON.parse(text.getJson())['translate']
+                    if (key?.includes('oil_scanner')) {
+                        let pos = Player.getPlayer().getChunkPos()
+                        OilStore.set(pos.getX(), pos.getY(),
+                            key.replace('createdieselgenerators.actionbar.oil_scanner.oil_', ''))
+                        OilStore.save()
+                    }
+                }
+            } catch { }
+        }
+    })))
     _listener.step = 5
     _listener.on(() => {
         if (scanning) return
@@ -1558,5 +1585,9 @@ if (isEnabled()) {
                 marker?.updateNearestMask(pcx, pcz)
             }
         }
-    }).offHandle = () => { teardown() }
+    }).offHandle = () => {
+        listenters.forEach(v => JsMacros.off(v))
+        listenters = []
+        teardown()
+    }
 }

@@ -1171,7 +1171,7 @@ const OilStore = {
         const dim = this.getDimension()
         return !!(this.data.dimensions[dim] && this.key(x, z) in this.data.dimensions[dim])
     },
-    /** @param {number} x @param {number} z @returns {number?} */
+    /** @param {number} x @param {number} z @returns {number?} @returns {{amount:number?,tag:string?}} */
     get(x, z) {
         const dim = this.getDimension()
         return this.data.dimensions[dim]?.[this.key(x, z)]

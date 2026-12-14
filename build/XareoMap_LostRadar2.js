@@ -1099,7 +1099,7 @@ const JEIAPI = {
             const Drop = DeobfRef.type('com.bawnorton.dcsharp.network.clientbound.ClientboundLostCitiesLootPacket$Drop')
             const Source = DeobfRef.type('com.bawnorton.dcsharp.network.clientbound.ClientboundLostCitiesLootPacket$Source')
             let recipePackets = Reflection.getReflect(LootIndex).get('cached')
-            recipePackets = null // 模拟服务器
+            // recipePackets = null // 模拟服务器
             let recipes
             if (recipePackets) {
                 recipes = Array.from(recipePackets).map(v => new LootRecipe(v.building(), v.containers(), v.drops()))

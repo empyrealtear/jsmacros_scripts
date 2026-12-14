@@ -744,5 +744,6 @@ if (isEnabled()) {
         listenters = []
         bus.stop()
         highlighter.stop()
+        bindStore.setState({ running: false })
     }
 }

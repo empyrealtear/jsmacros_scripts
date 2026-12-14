@@ -27,6 +27,7 @@ const SCAN_RADIUS = 50
 const scriptName = file.getName().replace(/\.(js|ts)$/, '')
 const _session = `${scriptName}:session`
 const _enabled = `${scriptName}:enabled`
+
 const session = GlobalVars.incrementAndGetInt(_session)
 const _listener = {
     tick: null, counter: 0, step: 3, offHandle: null,
@@ -760,10 +761,17 @@ class OilMarker {
         this.elements = new Map()
         /** @type {Set<string>} */
         this.unknownKeys = new Set()
+        /** @type {Set<string>} */
+        this.dirtyKeys = new Set()
         /** @type {Draw2D} */ this.d2d = Hud.createDraw2D()
         /** @type {string?} */ this.render = DeobfRef.methodName(IMPORT.Renderable, 'render', 'method_25394', 'm_88315_')
         /** @type {boolean} */
-        this.enabled = !GlobalVars.getBoolean(`${scriptName}:Hidden`)
+        this.hidden = GlobalVars.getBoolean(`${scriptName}:Hidden`)
+    }
+
+    /** 标记需要强制刷新的区块 */
+    markDirty(cx, cz) {
+        this.dirtyKeys.add(`${cx} ${cz}`)
     }
 
     /** 清空所有标记 */
@@ -779,7 +787,7 @@ class OilMarker {
      * @param {number} mcz
      */
     updateNearestMask(mcx, mcz) {
-        if (!this.enabled) return this.clear()
+        if (this.hidden) return this.clear()
 
         const dim = this.store.getDimension()
         const chunkMap = this.store.data.dimensions[dim] ?? {}
@@ -794,8 +802,8 @@ class OilMarker {
             const k = `${cx} ${cz}`
             if (!(k in chunkMap)) continue
             const oil = chunkMap[k]
-            if (oil?.amount <= 0 || oil?.tag == 'none') continue
-            want.set(`${cx},${cz}`, { oil, state: OilMarkerState.stateOf(oil, base, max) })
+            if (!oil || oil?.tag == 'none' || (!oil?.tag && oil?.amount == 0)) continue
+            want.set(`${cx} ${cz}`, { oil, state: OilMarkerState.stateOf(oil, base, max) })
         }
 
         // 2. 未扫描遮罩
@@ -805,7 +813,7 @@ class OilMarker {
             const cz = mcz + dz
             const k = `${cx} ${cz}`
             if (k in chunkMap) continue
-            wantUnknown.add(`${cx},${cz}`)
+            wantUnknown.add(`${cx} ${cz}`)
         }
 
         // 3. 移除未扫描遮罩
@@ -820,15 +828,16 @@ class OilMarker {
         // 4. 移除有油区块
         for (const [k, h] of Array.from(this.elements)) {
             if (this.unknownKeys.has(k)) continue
-            if (!want.has(k)) {
+            if (!want.has(k) || this.dirtyKeys.has(k)) {
                 this.overlay.removeElement(h)
                 this.elements.delete(k)
+                this.dirtyKeys.delete(k)
             }
         }
         // 5. 添加新增有油
         for (const [k, c] of want) {
             if (this.elements.has(k)) continue
-            const [cx, cz] = k.split(',').map(Number)
+            const [cx, cz] = k.split(' ').map(Number)
             const el = this.overlay.addElement(cx, cz, c.state.color, 16, false,
                 this.makeRender(c.state, c.oil, cx, cz))
             this.elements.set(k, el)
@@ -836,7 +845,7 @@ class OilMarker {
         // 6. 添加新增遮罩
         for (const k of wantUnknown) {
             if (this.elements.has(k)) continue
-            const [cx, cz] = k.split(',').map(Number)
+            const [cx, cz] = k.split(' ').map(Number)
             const el = this.overlay.addElement(cx, cz, OilMarkerState.unknown.color, 16, false,
                 this.makeRender(OilMarkerState.unknown, -1, cx, cz))
             this.elements.set(k, el)
@@ -906,10 +915,10 @@ class OilMarker {
 
     /** @returns {boolean} 切换开关 */
     toggle() {
-        this.enabled = !this.enabled
-        GlobalVars.putBoolean(`${scriptName}:Hidden`, this.enabled)
-        if (!this.enabled) this.clear()
-        return this.enabled
+        this.hidden = !this.hidden
+        GlobalVars.putBoolean(`${scriptName}:Hidden`, this.hidden)
+        if (!this.hidden) this.clear()
+        return this.hidden
     }
 }
 
@@ -1457,7 +1466,7 @@ function main() {
 
                 if (event.click(Event.KEY_H) && pressedKeys.includes(Event.ALT)) {
                     const on = marker.toggle()
-                    mclog(on ? '油田标记 §a开启' : '油田标记 §c关闭')
+                    mclog(on ? '油田标记 §c关闭' : '油田标记 §a开启')
                     if (on) {
                         const c = getCurrentCenter()
                         if (c) marker.updateNearestMask(c.cx, c.cz)
@@ -1563,6 +1572,8 @@ if (isEnabled()) {
                         OilStore.set(pos.getX(), pos.getY(),
                             key.replace('createdieselgenerators.actionbar.oil_scanner.oil_', ''))
                         OilStore.save()
+                        marker?.markDirty(pos.getX(), pos.getY())
+                        // latest_key = null
                         oil_scanner_used = false
                     }
                 }

@@ -1,6 +1,6 @@
 // 脚本名称: 失落城市雷达数据
 // 功能介绍: 在Xaero世界地图上显示失落城市雷达数据
-// 依赖模组: jsmacros、Xaero地图(Xaero's World Map、MiniMap)、失落城市雷达(LostRadar)、、DeceasedCraft# (亡者5.11.21+)
+// 依赖模组: jsmacros、Xaero地图(Xaero's World Map、MiniMap)、失落城市雷达(LostRadar)、DeceasedCraft# (亡者5.11.21更新)
 // 按键绑定：地图界面（H键 显示/隐藏标记、Shift+左键 添加/取消标记、Alt+左键 跳转到建筑战利品表）
 // 更新内容: v1.0 初始化脚本
 // 更新内容: v1.1 自动记录停留过的建筑区块，允许添加为常驻服务脚本，修复未正确获取维度名
@@ -13,6 +13,7 @@
 // 更新内容: v1.8 添加悬浮窗区域显示，纹理添加建筑级别
 // 更新内容: v1.9 修复ALI缓存路径异常，添加预览战利品模式切换按钮，优化建筑注册提示条件
 // 更新内容: v2.0 移除ALI兼容，改为使用dcsharp模组建筑战利品表
+// 更新内容: v2.1 调用dcsharp图标，添加图标、区域级别标识的开关
 
 /** 正则过滤 */
 const NAME_FILTER = null
@@ -1063,7 +1064,6 @@ const JEIAPI = {
         if (this.recipeType) {
             this.category = this.recipeManager.getRecipeCategory(this.recipeType)
             this.recipes = this.getRecipes()
-            // this.recipes = Array.from(this.recipeManager.createRecipeLookup(this.recipeType).get().toList())
             // this.recipes = [] // 模拟服务器
             try { this.save() } catch (e) { mclog(`[JEIAPI] ${e}`) }
         }
@@ -1303,6 +1303,12 @@ class VisitedStore {
     /** 标记高亮开关（默认开） @returns {boolean} */
     getHighlight() { return !!this.getPref('highlight', true) }
     setHighlight(v) { return !!this.setPref('highlight', !!v) }
+    /** 建筑图标开关（默认开） @returns {boolean} */
+    getIconSwitch() { return !!this.getPref('icon', true) }
+    setIconSwitch(v) { return !!this.setPref('icon', !!v) }
+    /** 建筑区域开关（默认开） @returns {boolean} */
+    getLevelSwitch() { return !!this.getPref('level', true) }
+    setLevelSwitch(v) { return !!this.setPref('level', !!v) }
 }
 
 /** 标记状态（附带纹理初始化） */
@@ -1319,13 +1325,15 @@ const MarkerState = {
             // 小建筑
             state.texture = Hud.createTexture(16, 16, `lostradar_marker_${name}`)
                 .setGraphicsColor(0x000000).fillRect(0, 0, 16, 16)
-                .setGraphicsColor(state.color).drawRoundRect(-1, -1, 17, 17, 8, 8)
-                .drawRoundRect(1, 1, 13, 13, 16, 16)
+                .setGraphicsColor(state.color)
+                .drawRoundRect(-1, -1, 17, 17, 8, 8)
+                // .drawRoundRect(1, 1, 13, 13, 16, 16)
                 .update()
             // 大建筑
             state.largeTexture = Hud.createTexture(16, 16, `lostradar_marker_large_${name}`)
                 .setGraphicsColor(0x000000).fillRect(0, 0, 15, 15)
-                .setGraphicsColor(state.color).drawRoundRect(0, 0, 15, 15, 16, 16)
+                .setGraphicsColor(state.color)
+                // .drawRoundRect(0, 0, 15, 15, 16, 16)
                 .drawRect(0, 0, 15, 15)
                 .update()
         }
@@ -1361,6 +1369,10 @@ class RadarMarker {
         /** @type {Draw2D} */ this.d2d = Hud.createDraw2D()
         /** @type {boolean} 渲染开关 */
         this.enabled = store.getHighlight()
+        /** @type {boolean} 图标开关 */
+        this.iconEnabled = store.getIconSwitch()
+        /** @type {boolean} 图标开关 */
+        this.levelEnabled = store.getLevelSwitch()
         /** @type {string} render方法名 */
         this.render = DeobfRef.methodName(ModImport.Renderable, 'render', 'method_25394', 'm_88315_')
     }
@@ -1372,6 +1384,18 @@ class RadarMarker {
         this.store.setHighlight(this.enabled)
         if (!this.enabled) this.clear()
         return this.enabled
+    }
+    /** 切换图标开关 */
+    toggleIcon(v) {
+        this.iconEnabled = v ?? !this.iconEnabled
+        this.store.setIconSwitch(this.iconEnabled)
+        return this.iconEnabled
+    }
+    /** 切换区域开关 */
+    toggleLevel(v) {
+        this.levelEnabled = v ?? !this.levelEnabled
+        this.store.setLevelSwitch(this.levelEnabled)
+        return this.levelEnabled
     }
     /**
      * 判断某区块的标记状态
@@ -1395,7 +1419,9 @@ class RadarMarker {
         return {
             state, isLarge: entry.name().startsWith('multi_'),
             level: regionInfo ? regionInfo.level : 0,
-            temp: regionInfo.temp ?? 0
+            temp: regionInfo.temp ?? 0,
+            style: regionInfo.id,
+            name: entry.name()
         }
     }
     /**
@@ -1403,9 +1429,11 @@ class RadarMarker {
      * @param {MarkerStateDef} state 已算好的状态（由 rebuild 传入）
      * @param {number} temp 寒热
      * @param {number} level 级别
+     * @param {string} style 建筑归属
+     * @param {string} name 建筑id
      * @returns {Function}
      */
-    makeRender(isLarge, state, level, temp) {
+    makeRender(isLarge, state, level, temp, style, name) {
         const self = this
         return JavaWrapper.methodToJava((args) => {
             try {
@@ -1421,18 +1449,36 @@ class RadarMarker {
                 let half = (e.size / 2) * scale
                 let deg = isWorldMap ? 0 : isLocked ? 0 : -90 - (Player.getPlayer().getYaw() ?? 0)
 
-                let img = self.d2d.imageBuilder()
-                    .fromCustomImage(tex).alpha(isWorldMap ? 150 : 130)
+                let img = self.d2d.imageBuilder().fromCustomImage(tex)
+                    .alpha(isWorldMap ? 180 : 150)
                     .pos((localX - half) | 0, (localY - half) | 0)
                     .size(Math.max(2, (half * 2) | 0), Math.max(2, (half * 2) | 0))
                     .rotation(deg).rotateCenter(true)
                     .build()
                 img[self.render](graphics, 0, 0, 0)
-                if (level > 0) {
+                if (this.iconEnabled) {
+                    try {
+                        const PBI = DeobfRef.type('com.bawnorton.dcsharp.client.compat.lostcities.pamphlet.PamphletBuildingIcons')
+                        if (name == 'multi_alienresearch')
+                            name = 'multi_airforcebase'
+                        else if (name == 'building_warehouseadamaged')
+                            name = 'building_warehousebdamaged'
+                        let path = `${PBI.forBuilding(new ResourceLocation('deceasedcraft', name), null)}`
+                        let building = self.d2d.imageBuilder().identifier(path)
+                            .imagePos(0, 0).regionSize(64, 64).textureSize(64, 64)
+                            .rotation(deg).rotateCenter(true)
+                            .size(Math.max(2, (half * 2) | 0), Math.max(2, (half * 2) | 0))
+                            .align(img, 'CenterOnCenter', 'CenterOnCenter').build()
+                        building[self.render](graphics, 0, 0, 0)
+                    } catch (e) {
+                        _dev && FS.open('debug.txt').append(e + '\n')
+                    }
+                }
+                if (level > 0 && this.levelEnabled) {
                     let textColor = [0x0078d4, 0x00b294, 0xd83b01][temp + 1]
                     let text = self.d2d.textBuilder().text(RomanNumber[level])
                         .color(textColor).scale(scale * (isLarge ? 1 : 0.8))
-                        .build().align(img, 'CenterOnCenter', 'CenterOnCenter')
+                        .align(img, 'CenterOnCenter', 'CenterOnCenter').build()
                     text[self.render](graphics, 0, 0, 0)
                 }
             } catch (err) { mclog(`[地图渲染管线] ${err}]`, 12) }
@@ -1469,7 +1515,7 @@ class RadarMarker {
                 if (!st) continue
                 if (NAME_FILTER && !NAME_FILTER.test(utils.transkey(entry.translatableKey())))
                     continue
-                want.set(k, { entry, isLarge: st.isLarge, state: st.state, level: st.level, temp: st.temp })
+                want.set(k, { entry, ...st })
             }
         }
         // 移除不在 want 的
@@ -1480,11 +1526,12 @@ class RadarMarker {
             }
         }
         // 添加新增的
-        for (let [k, { entry, isLarge, state, level, temp }] of want) {
+        for (let [k, { entry, isLarge, state, level, temp, style, name }] of want) {
             if (this.elements.has(k)) continue
             let [cx, cz] = k.split(',').map(Number)
             let size = isLarge ? 16 : 14
-            let el = this.overlay.add(cx, cz, state.color, size, isLarge, this.makeRender(isLarge, state, level, temp))
+            let el = this.overlay.add(cx, cz, state.color, size, isLarge,
+                this.makeRender(isLarge, state, level, temp, style, name))
             this.elements.set(k, el)
         }
     }
@@ -1551,6 +1598,8 @@ class RadarTooltip {
         lines.push(` §8-§7 去过: ${visited ? '§a已去过' : '§c未去过'}`)
         lines.push(`§8[§6H键§8] ${marker.enabled ? '显示标记' : '隐藏标记'}`)
         lines.push(`§8[§6Shift+左键§8] ${visited ? '取消标记' : '标记去过'}`)
+        lines.push(`§8[§6Alt+左键§8] 跳转JEI`)
+        // buildings.forEach(v => { lines.push(`${v}`) })
         return lines
     }
     /**
@@ -1674,9 +1723,9 @@ function main() {
             screen.addDraw2D(tipDraw.target, 0, 0, 0, 0)
             let btns = [
                 new Button(tipDraw.target, {
-                    x: 55, y: 8, width: 20, height: 16,
+                    x: 30, y: 8, width: 20, height: 16,
                     enabled: (self) => marker.enabled,
-                    text: (self) => self.enabled ? '高亮' : '隐藏',
+                    text: (self) => `${self.enabled ? '§a' : '§c'}高亮`,
                     onClick: (self, event) => {
                         let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
                         let key = `${cx},${cz}`, dim = World.getDimension()
@@ -1685,7 +1734,37 @@ function main() {
                         marker.rebuild(cx, cz, dim, true)
                     },
                     onHover: (self, event) => {
-                        tipDraw.tooltips = [{ tips: [`§8[§6H§8]§f 当前模式: ${self.enabled ? '高亮' : '隐藏'}`] }]
+                        tipDraw.tooltips = [{ tips: [`§8[§6H§8]§f 当前模式: ${self.enabled ? '高亮' : '隐藏'}建筑标记`] }]
+                    }
+                }).buildandAdd(),
+                new Button(tipDraw.target, {
+                    x: 55, y: 8, width: 20, height: 16,
+                    enabled: (self) => marker.iconEnabled,
+                    text: (self) => `${self.enabled ? '§a' : '§c'}图标`,
+                    onClick: (self, event) => {
+                        let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
+                        let key = `${cx},${cz}`, dim = World.getDimension()
+                        marker.toggleIcon()
+                        self.update()
+                        marker.rebuild(cx, cz, dim, true)
+                    },
+                    onHover: (self, event) => {
+                        tipDraw.tooltips = [{ tips: [`§f 当前模式: ${self.enabled ? '显示' : '隐藏'}小图标`] }]
+                    }
+                }).buildandAdd(),
+                new Button(tipDraw.target, {
+                    x: 80, y: 8, width: 20, height: 16,
+                    enabled: (self) => marker.levelEnabled,
+                    text: (self) => `${self.enabled ? '§a' : '§c'}区域`,
+                    onClick: (self, event) => {
+                        let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
+                        let key = `${cx},${cz}`, dim = World.getDimension()
+                        marker.toggleLevel()
+                        self.update()
+                        marker.rebuild(cx, cz, dim, true)
+                    },
+                    onHover: (self, event) => {
+                        tipDraw.tooltips = [{ tips: [`§f 当前模式: ${self.enabled ? '显示' : '隐藏'}区域等级标识`] }]
                     }
                 }).buildandAdd(),
             ]

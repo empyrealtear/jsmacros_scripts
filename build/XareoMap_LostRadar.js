@@ -1,7 +1,7 @@
 // 脚本名称: 失落城市雷达数据
 // 功能介绍: 在Xaero世界地图上显示失落城市雷达数据
-// 依赖模组: jsmacros、Xaero地图(Xaero's World Map、MiniMap)、失落城市雷达(LostRadar)、ALI高级战利品信息（可选）
-// 按键绑定：地图界面（H键 显示/隐藏标记、Shift+左键 添加/取消标记、Alt+左键 跳转到ALI高级战利品信息）
+// 依赖模组: jsmacros、Xaero地图(Xaero's World Map、MiniMap)、失落城市雷达(LostRadar)、DeceasedCraft# (亡者5.11.21更新)
+// 按键绑定：地图界面（H键 显示/隐藏标记、Shift+左键 添加/取消标记、Alt+左键 跳转到建筑战利品表）
 // 更新内容: v1.0 初始化脚本
 // 更新内容: v1.1 自动记录停留过的建筑区块，允许添加为常驻服务脚本，修复未正确获取维度名
 // 更新内容: v1.2 根据成就完成记录显示建筑是否已收集
@@ -12,12 +12,12 @@
 // 更新内容: v1.7 修复公测版小地图锁定北方获取问题，添加高级战利品显示问题
 // 更新内容: v1.8 添加悬浮窗区域显示，纹理添加建筑级别
 // 更新内容: v1.9 修复ALI缓存路径异常，添加预览战利品模式切换按钮，优化建筑注册提示条件
-// 更新内容: v1.9.1 修复进存档前服务先触发脚本导致的异常，修复切换存档标记缓存未同步切换的问题
-// 更新内容: v1.9.2 高亮/战利品模式开关持久化到 visited 存储文件
-// 更新内容: v1.9.3 添加全局正则过滤项
+// 更新内容: v2.0 移除ALI兼容，改为使用dcsharp模组建筑战利品表
+// 更新内容: v2.1 调用DCTweaks图标材质，合并大建筑标记，恢复ALI兼容
 
 /** 正则过滤 */
 const NAME_FILTER = null
+// NAME_FILTER = /multi_/ // 仅大建筑
 
 const scriptName = file.getName().replace(/\.(js|ts)$/, '')
 const _session = `${scriptName}:session`
@@ -284,7 +284,6 @@ class ModBuilder {
      */
     /**  @returns {JavaClass<XaeroElement>} */
     static createElementClass() {
-
         const name = this.Element
         const { String, Function } = ModImport
         return this.load(name) ?? this.builder({
@@ -977,29 +976,132 @@ const utils = {
     transkey(key) { return Chat.createTextHelperFromTranslationKey(key).getString().trim() },
     /** @return {mcjty.lostradar.data.MapPalette$PaletteEntry} */
     getRadarData(x, z, level) { return ClientMapData.getPaletteEntry(level ?? this.level(), new ChunkPos(x, z)) },
-    /** 扩展相邻同名建筑区块
-     * @param {number} cx 中心区块 X
-     * @param {number} cz 中心区块 Z
-     * @param {mcjty.lostradar.data.MapPalette$PaletteEntry} centerEntry 中心区块条目
-     * @returns {string[]} 区块 key 列表（含自身）
+    /**
+     * 获取包含 (cx,cz) 的单栋大型建筑全部区块 key；普通建筑返回自身
+     * @param {number} cx @param {number} cz
+     * @param {mcjty.lostradar.data.MapPalette$PaletteEntry} entry
+     * @returns {string[]}
      */
-    expandSameBuilding(cx, cz, centerEntry) {
-        const name = centerEntry.name()
+    buildingChunks(cx, cz, entry) {
+        if (!entry.name().startsWith('multi_'))
+            return [`${cx},${cz}`]
+        const b = this.rectBounds(cx, cz, entry)
+        if (!b) return [`${cx},${cz}`]
+        const list = []
+        for (let x = b.minCX; x <= b.maxCX; x++)
+            for (let z = b.minCZ; z <= b.maxCZ; z++)
+                list.push(`${x},${z}`)
+        return list
+    },
+    /**
+     * 大型建筑矩形包围盒
+     * @param {number} cx @param {number} cz @param {any} entry
+     * @returns {{minCX:number,minCZ:number,maxCX:number,maxCZ:number,
+     *            centerX:number,centerZ:number,width:number,height:number}|null}
+     */
+    rectBounds(cx, cz, entry) {
+        const name = entry.name()
+        const level = utils.level()
+        const area = entry.buildings().size()
+        if (!area) return null
+
+        const same = (x, z) => {
+            const e = this.getRadarData(x, z, level)
+            return e && e.name() === name
+        }
+        if (!same(cx, cz)) return null
+
+        // 大建筑最大 7x7，BFS 半径 8 足够扫全，同时防止无限扩展
+        const BFS_RADIUS = 8
         const visited = new Set([`${cx},${cz}`])
-        if (!name.startsWith('multi_')) return Array.from(visited)
-        const queue = [[cx, cz]], level = utils.level()
-        while (queue.length > 0) {
-            let [x, z] = queue.shift()
-            for (let [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-                let nx = x + dx, nz = z + dz, nkey = `${nx},${nz}`
-                if (visited.has(nkey)) continue
-                let nEntry = this.getRadarData(nx, nz, level)
-                if (!nEntry || nEntry.name() !== name) continue
-                visited.add(nkey)
+        const queue = [[cx, cz]]
+        while (queue.length) {
+            const [x, z] = queue.shift()
+            for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                const nx = x + dx, nz = z + dz
+                if (Math.abs(nx - cx) > BFS_RADIUS || Math.abs(nz - cz) > BFS_RADIUS) continue
+                const nk = `${nx},${nz}`
+                if (visited.has(nk)) continue
+                if (!same(nx, nz)) continue
+                visited.add(nk)
                 queue.push([nx, nz])
             }
         }
-        return Array.from(visited)
+
+        // 簇区块数不是单栋 area 的整数倍 → 数据不完整，保守返回 null
+        if (visited.size % area !== 0) return null
+
+        const cells = Array.from(visited).map(k => k.split(',').map(Number))
+        const has = (x, z) => visited.has(`${x},${z}`)
+
+        const toBounds = (minCX, minCZ, maxCX, maxCZ) => {
+            const blockMinX = minCX << 4, blockMinZ = minCZ << 4
+            const blockMaxX = (maxCX + 1) << 4, blockMaxZ = (maxCZ + 1) << 4
+            return {
+                minCX, minCZ, maxCX, maxCZ,
+                centerX: (blockMinX + blockMaxX) / 2,
+                centerZ: (blockMinZ + blockMaxZ) / 2,
+                width: blockMaxX - blockMinX,
+                height: blockMaxZ - blockMinZ,
+            }
+        }
+
+        const total = visited.size
+        const N = total / area
+        const xs = cells.map(c => c[0]), zs = cells.map(c => c[1])
+        const minX = Math.min(...xs), maxX = Math.max(...xs)
+        const minZ = Math.min(...zs), maxZ = Math.max(...zs)
+
+        // N == 1：整簇即单栋矩形（必须无空洞）
+        if (N === 1) {
+            for (let x = minX; x <= maxX; x++)
+                for (let z = minZ; z <= maxZ; z++)
+                    if (!has(x, z)) return null
+            return toBounds(minX, minZ, maxX, maxZ)
+        }
+
+        // N > 1：枚举 area 的因数对 (w,h)，尝试切出 N 个互斥矩形
+        const pairs = []
+        for (let w = 1; w <= area; w++) {
+            if (area % w !== 0) continue
+            pairs.push([w, area / w])
+        }
+        pairs.sort((a, b) => b[0] - a[0])
+
+        const occupied = new Set()
+        const rects = []
+        for (const [w, h] of pairs) {
+            rects.length = 0
+            occupied.clear()
+            let okAll = true
+            for (const [x0, z0] of cells) {
+                const k0 = `${x0},${z0}`
+                if (occupied.has(k0)) continue
+                let placed = false
+                for (let x1 = x0 - w + 1; x1 <= x0 && !placed; x1++) {
+                    for (let z1 = z0 - h + 1; z1 <= z0 && !placed; z1++) {
+                        let ok = true
+                        for (let x = x1; x < x1 + w && ok; x++)
+                            for (let z = z1; z < z1 + h; z++) {
+                                const kk = `${x},${z}`
+                                if (!has(x, z) || occupied.has(kk)) { ok = false; break }
+                            }
+                        if (!ok) continue
+                        for (let x = x1; x < x1 + w; x++)
+                            for (let z = z1; z < z1 + h; z++)
+                                occupied.add(`${x},${z}`)
+                        rects.push({ minCX: x1, minCZ: z1, maxCX: x1 + w - 1, maxCZ: z1 + h - 1 })
+                        placed = true
+                    }
+                }
+                if (!placed) { okAll = false; break }
+            }
+            if (okAll && rects.length === N) break
+        }
+
+        if (rects.length !== N) return null
+        const hit = rects.find(r => cx >= r.minCX && cx <= r.maxCX && cz >= r.minCZ && cz <= r.maxCZ)
+        return hit ? toBounds(hit.minCX, hit.minCZ, hit.maxCX, hit.maxCZ) : null
     },
     /**
      * 标记某区块所属建筑簇为已去过
@@ -1013,7 +1115,7 @@ const utils = {
     markChunkAt(cx, cz, dim, toggle, actionBar = false) {
         let entry = this.getRadarData(cx, cz)
         if (!entry || entry.buildings().size() === 0) return false
-        let cluster = this.expandSameBuilding(cx, cz, entry)
+        let cluster = this.buildingChunks(cx, cz, entry)
         let allVisited = cluster.every(k => visitedStore.getTime(dim, k) != null)
         let targetState = toggle ? !allVisited : true
         let changed = 0
@@ -1048,138 +1150,186 @@ const DCAdvancement = {
         }
     }
 }
-/** JEI ALI战利品信息 */
+/** JEI 战利品信息 */
 const JEIAPI = {
-    path: 'data/ali_chest_loot.json', recipes: [], localRecipes: {}, inited: false,
-    priorityKeys: ['artifacts', 'nameless_trinkets', 'legendarysurvivaloverhaul', 'tacz', 'secruitycraft'],
+    $NbtUtils: DeobfRef.class(
+        'net.minecraft.nbt.NbtUtils', 'net.minecraft.class_2512',
+        'net.minecraft.nbt.NbtHelper', 'net.minecraft.src.C_4943_'),
+    recipes: [], mode: null,
+    path: 'data/lost_cities_loot.json',
+    modes: {
+        dcsharp: 'deceasedcraft:lost_cities_loot',
+        ali: 'ali:chest_loot'
+    },
     isOffline() { return visitedStore.getOffline() },
     toggleOffline(v) { return visitedStore.setOffline(v ?? !this.isOffline()) },
-    init(offline) {
-        if (this.inited) return this
+    init() {
+        if (this.mode) return this
         this.jei = DeobfRef.type('mezz.jei.common.Internal')?.getJeiRuntime()
-        this.typeId = new ResourceLocation('ali:chest_loot')
         if (!this.jei) return // 未安装JEI
+        let types = Object.fromEntries(Array.from(this.jei.getJeiHelpers()
+            .getAllRecipeTypes().toArray()).map(v => [`${v.getUid()}`, v]))
         this.recipeManager = this.jei.getRecipeManager()
         this.recipesGui = this.jei.getRecipesGui()
-        this.recipeType = this.recipeManager.getRecipeType(this.typeId).orElse(null)
-        if (this.recipeType) {
-            this.category = this.recipeManager.getRecipeCategory(this.recipeType)
-            this.recipes = Array.from(this.recipeManager.createRecipeLookup(this.recipeType).get().toList())
-            // this.recipes = [] // 模拟服务器
-            try { this.save() } catch (e) { mclog(`[JEIAPI] ${e}`) }
+        for (let [k, v] of Object.entries(this.modes)) {
+            if (v in types) {
+                this.mode = k
+                this.typeId = new ResourceLocation(v)
+                this.recipeType = types[v]
+                break
+            }
         }
-        try { this.localRecipes = this.load() } catch (e) { mclog(`[JEIAPI] ${e}`) }
-        if (this.recipes.length + Object.keys(this.localRecipes).length == 0) return
-        this.inited = true
+        if (this.typeId && this.recipeType) {
+            this.category = this.recipeManager.getRecipeCategory(this.recipeType)
+            this.recipes = this.getRecipes()
+        }
+        this.save()
+        if (this.recipes.length == 0) return
         return this
     },
     show(filter_handle) {
-        if (!this.inited || !filter_handle) return
-        if (this.recipes.length > 0 && !this.isOffline()) {
-            let results = this.recipes.filter(v => filter_handle(`${v.type().id()}`))
+        if (!this.mode || !filter_handle) return
+        if (this.recipes.length > 0) {
+            let results = this.recipes.filter(v => filter_handle(v))
             if (results.length == 0) return
             Client.runOnMainThread(JavaWrapper.methodToJava(() => {
                 this.recipesGui.showRecipes(this.category, results, JavaUtils.createArrayList())
-            }), true, 1000)
+            }), true, 3000)
             return true
         }
         return false
     },
-    collect(node, outarr) {
-        if (!node) return
-        if (/ItemNode|ItemStackNode/.test(Reflection.getClassName(node))) {
-            let bounds = node.getCount().bounds()
-            for (let v of node.getItems()) {
-                let it = new ItemStackHelper(v)
-                let enchants = Array.from(it.getEnchantments())
-                outarr.push({
-                    id: it.getItemId(),
-                    name: it.getName().getString() + (enchants.length == 0 ? '' :
-                        `[${enchants.map(v => v.getLevelName(v.getLevel())).join(', ')}]`),
-                    chance: node.getChance(),
-                    min: bounds.lo(), max: bounds.hi()
-                })
-            }
-        } else if (node.nodes)
-            for (const c of node.nodes())
-                this.collect(c, outarr)
+    add(type, recipes) {
+        Client.runOnMainThread(JavaWrapper.methodToJava(() => this.recipeManager?.addRecipes(type, recipes)), true, 3000)
     },
-    simplify(entry) {
-        let map = new Map(), items = {}
-        for (let pool of entry.nodes ? entry.nodes() : []) {
-            if (!/LootPoolNode/.test(Reflection.getClassName(pool))) continue
-            let poolMap = new Map(), arr = []
-            this.collect(pool, arr)
-            for (let it of arr) {
-                let c = poolMap.get(it.id)
-                if (!c) poolMap.set(it.id, { ...it })
-                else {
-                    c.min = Math.min(c.min, it.min), c.max = Math.max(c.max, it.max)
-                    if (c.chance == null) c.chance = it.chance
-                }
-            }
-            for (let it of poolMap.values()) {
-                let c = map.get(it.id)
-                if (!c) map.set(it.id, { name: it.name, chances: [it.chance], min: it.min, max: it.max })
-                else {
-                    c.chances.push(it.chance)
-                    c.min = Math.min(c.min, it.min)
-                    c.max = Math.max(c.max, it.max)
-                    if (!c.name && it.name)
-                        c.name = it.name
-                }
-            }
-        }
-        for (let [id, it] of map) {
-            let u = [...new Set(it.chances.filter(c => c != null))].sort((a, b) => a - b)
-            items[id] = {
-                name: it.name,
-                chance: u.length === 0 ? null : u.length === 1 ? u[0] : u,
-                count: it.min === it.max ? it.min : `${it.min}-${it.max}`
-            }
-        }
-        return items
+    hide(type, recipes) {
+        Client.runOnMainThread(JavaWrapper.methodToJava(() => this.recipeManager?.hideRecipes(type, recipes)), true, 3000)
     },
-    load() { return FS.exists(this.path) ? JSON.parse(FS.open(this.path).read()) : {} },
+    getRecipes() {
+        let typeId = this.typeId, recipeType = this.recipeType
+        try {
+            const DCSharp = DeobfRef.type('com.bawnorton.dcsharp.DCSharp')?.getCompat()
+            const LootIndex = DCSharp?.getLostCitiesCompat()?.orElse(null)?.getLootIndex()
+            const LootRecipe = DeobfRef.type('com.bawnorton.dcsharp.client.compat.lostcities.jei.LostCitiesLootRecipe')
+            const Drop = DeobfRef.type('com.bawnorton.dcsharp.network.clientbound.ClientboundLostCitiesLootPacket$Drop')
+            const Source = DeobfRef.type('com.bawnorton.dcsharp.network.clientbound.ClientboundLostCitiesLootPacket$Source')
+            let recipePackets = Reflection.getReflect(LootIndex).get('cached')
+            // recipePackets = null // 模拟服务器
+            let recipes
+            if (recipePackets) {
+                recipes = Array.from(recipePackets).map(v => new LootRecipe(v.building(), v.containers(), v.drops()))
+            } else {
+                recipes = this.load().map(recipe => new LootRecipe(
+                    new ResourceLocation(recipe.building), recipe.containers,
+                    JavaUtils.createArrayList(recipe.drops.map(drop => {
+                        let manager = Client.getRegistryManager()
+                        let itemstack = drop.nbt ?
+                            manager.getItemStack(drop.itemid, drop.nbt) :
+                            manager.getItemStack(drop.itemid)
+                        return new Drop(
+                            itemstack.getRaw(),
+                            drop.chance,
+                            drop.averageCount,
+                            JavaUtils.createArrayList(drop.sources.map(source =>
+                                new Source(new ResourceLocation(source.block), source.chance)
+                            ))
+                        )
+                    })))
+                )
+            }
+            let registerMap = new Set(), hide = [], add = []
+            this.getRegisteredRecipes(recipeType).forEach(v => {
+                let building = `${v.building()}`
+                if (registerMap.has(building))
+                    hide.push(v)
+                else
+                    registerMap.add(building)
+            })
+            recipes.forEach(v => {
+                let building = `${v.building()}`
+                if (!registerMap.has(building)) {
+                    add.push(v)
+                    registerMap.add(building)
+                }
+            })
+            this.hide(recipeType, JavaUtils.createArrayList(hide))
+            this.add(recipeType, JavaUtils.createArrayList(add))
+            return recipes
+        } catch (e) {
+            return this.getRegisteredRecipes(recipeType)
+        }
+    },
+    getRegisteredRecipes(recipeType) {
+        return Array.from(this.recipeManager.createRecipeLookup(recipeType).get().toList())
+    },
+    load() { return FS.exists(this.path) ? JSON.parse(FS.open(this.path).read()) : [] },
     save() {
         if (this.recipes.length == 0 || FS.exists(this.path)) return
-        let result = {}
-        for (let i = 0; i < this.recipes.length; i++) {
-            let r = this.recipes[i].type(), id = `${r.id()}`
-            if (!/deceasedcraft:/.test(id)) continue
-            let name = utils.transkey(id.replace('deceasedcraft:', 'ali/loot_table/'))
-            let outputs = {}
-            for (let v of r.outputs()) {
-                let it = new ItemStackHelper(v)
-                outputs[it.getItemId()] = it.getName().getString()
-            }
-            let items = this.simplify(r.entry())
-            for (let k in items)
-                if (!items[k].name)
-                    items[k].name = outputs[k] || null
-            result[id] = { name, items }
+        let results = []
+        if (this.mode == 'dcsharp') {
+            results = Array.from(this.recipes).map(recipe => {
+                let drops = Array.from(recipe.drops())
+                return {
+                    building: `${recipe.building()}`,
+                    containers: recipe.containers(),
+                    drops: drops.map(drop => {
+                        /** @type {ItemStackHelper} */
+                        let itemstack = new ItemStackHelper(drop.item())
+                        let map = {
+                            itemid: itemstack.getItemId(),
+                            chance: drop.chance(),
+                            averageCount: drop.averageCount(),
+                            sources: Array.from(drop.sources()).map(source => {
+                                return { block: `${source.block()}`, chance: source.chance() }
+                            }),
+                        }
+                        if (itemstack.getNBT())
+                            map.nbt = this.$NbtUtils.call(['structureToSnbt', 'method_32271',
+                                'toNbtProviderString', 'm_178063_'], itemstack.getNBT().getRaw())
+                        return map
+                    })
+                }
+            })
+        } else {
+            // 直接从战利品注册表读取
+            results = LostCitiesLootIndex.build() ?? []
         }
-        if (Object.keys(result).length > 0) {
+
+        if (Object.keys(results).length > 0) {
             let dir = this.path.substring(0, this.path.lastIndexOf('/'))
             if (!FS.exists(dir)) FS.makeDir(dir)
-            FS.open(this.path).write(JSON.stringify(result, null, 4))
-            mclog(`已保存${Object.keys(result).length}条配方到§6${this.path}`)
+            FS.open(this.path).write(JSON.stringify(results, null, 4))
+            mclog(`已保存${Object.keys(results).length}条配方到§6${this.path}`)
         }
     },
+    priorityKeys: ['artifacts', 'nameless_trinkets', 'legendarysurvivaloverhaul', 'tacz', 'secruitycraft'],
     pretty(callback) {
         /** @type {Record<string,Set<string>>} */
         let map = {}
-        for (let k of Object.keys(this.localRecipes))
-            if (callback && callback(k)) {
-                let v = this.localRecipes[k]
-                for (let ik of Object.keys(v.items)) {
-                    let iv = v.items[ik]
-                    let [namespace, path] = ik.split(':')
-                    map[namespace] ??= new Set()
-                    let chance = [iv.chance].flat(2).map(z => (z * 100).toFixed(2) + '%').join(',')
-                    map[namespace].add(`    §8- §f${iv.name}§f: ${iv.count} (${chance}) §7[${v.name.split('|').splice(1).join('-')}]`)
+        let manager = Client.getRegistryManager()
+        for (let entry of (this.load() ?? [])) {
+            let { building, containers, drops } = entry
+            if (callback && callback(entry)) {
+                for (let drop of drops) {
+                    let item = drop.nbt ? manager.getItemStack(drop.itemid, drop.nbt) : manager.getItemStack(drop.itemid)
+                    let name = item.getName().getString()
+                    let enchants = Array.from(item.getEnchantments())
+                    if (enchants.length > 0)
+                        name += `[${enchants.map(v => v.getLevelName(v.getLevel())).join(', ')}]`
+                    let [namespace, path] = drop.itemid.split(':')
+                    map[namespace] ??= []
+                    let chance = (drop.chance * 100).toFixed(2).replace(/[\.0]+$/, '') + '%'
+                    let count = drop.averageCount?.toFixed(2).replace(/[\.0]+$/, '')
+                    map[namespace].push(`    §8- §f${name}§f: ${count} (${chance})`)
+                    drop.sources?.map(v => {
+                        let blockName = manager.getBlock(v.block).getName().getString()
+                        let blockChance = `${(v.chance * 100).toFixed(2).replace(/[\.0]+$/, '')}%`
+                        map[namespace].push(`        §8- §7${blockName}: ${blockChance}`)
+                    })
                 }
             }
+        }
+
         return Object.entries(map).sort((a, b) => {
             let keyA = a[0], keyB = b[0]
             let idxA = this.priorityKeys.indexOf(keyA)
@@ -1195,9 +1345,325 @@ const JEIAPI = {
             if (isPriorityA && isPriorityB) return idxA - idxB
             // 4. 都不是优先 -> 按字母序排
             return keyA.localeCompare(keyB)
-        }).map(([k, v]) => [`§7[§6${k}§7]`, ...Array.from(v).sort()]).flat()
+        }).map(([k, v]) => [`§7[§6${k}§7]`, ...v]).flat()
     }
 }
+
+const LostCitiesLootIndex = {
+    $CustomRegistries: DeobfRef.type('mcjty.lostcities.setup.CustomRegistries'),
+    $DataTools: DeobfRef.type('mcjty.lostcities.worldgen.lost.regassets.data.DataTools'),
+    $ResourceLocation: DeobfRef.type('net.minecraft.resources.ResourceLocation'),
+    statCache: {},
+    level() {
+        try {
+            let mc = Client.getMinecraft(), dim = World.getDimension()
+            let server = mc.m_91092_()
+            for (let i of server.m_129784_())
+                if (`${i.m_135782_()}` == dim) return server.m_129880_(i)
+        } catch {
+            return World.getRaw()
+        }
+    },
+    getRegistry(level, key) { return level?.m_9598_()?.m_175515_(key) },
+    getLootData(level) { return level.m_7654_().m_177941_() },
+    build() {
+        let level = this.level()
+        if (!level) return null
+        let conditions = this.getRegistry(level, this.$CustomRegistries.CONDITIONS_REGISTRY_KEY)
+        let placements = this.lootPlacements(level)
+        let resources = this.getLootData(level)
+        this.statCache = {}
+        let byBuilding = {}
+        for (let [building, containerMap] of Object.entries(placements)) {
+            let stats = byBuilding[building] ??= {
+                outcomes: {},
+                sources: {},
+                blocks: {},
+                containers: 0
+            }
+            for (let [key, occurrences] of Object.entries(containerMap)) {
+                let [blockStr, lootEntry] = key.split('|')
+                let condition = conditions.m_7745_(this.$DataTools.fromName(lootEntry))
+                if (!condition) continue
+                stats.containers += occurrences
+                stats.blocks[blockStr] = (stats.blocks[blockStr] ?? 0) + occurrences
+
+                let condOutcomes = this.conditionOutcomes(condition, resources)
+                for (let [itemKey, outcome] of Object.entries(condOutcomes)) {
+                    let newChance = 1 - Math.pow(1 - outcome.chance, occurrences)
+                    let newExpected = outcome.count * occurrences
+                    let prev = stats.outcomes[itemKey]
+                    if (prev) {
+                        stats.outcomes[itemKey] = {
+                            chance: 1.0 - (1.0 - prev.chance) * (1.0 - newChance),
+                            count: prev.count + newExpected
+                        }
+                    } else {
+                        stats.outcomes[itemKey] = { chance: newChance, count: newExpected }
+                    }
+                    let srcMap = stats.sources[itemKey] ??= {}
+                    srcMap[blockStr] = (srcMap[blockStr] ?? 0) + outcome.chance * occurrences
+                }
+            }
+        }
+        let result = []
+        for (let building of Object.keys(byBuilding).sort()) {
+            let stats = byBuilding[building]
+            let dropEntries = Object.entries(stats.outcomes)
+                .filter(([, o]) => o.chance > 0.0)
+                .sort((a, b) => {
+                    if (b[1].chance !== a[1].chance) return b[1].chance - a[1].chance
+                    let ia = this.parseItemKey(a[0]).item, ib = this.parseItemKey(b[0]).item
+                    if (ia !== ib) return ia.localeCompare(ib)
+                    return this.parseItemKey(a[0]).tag.localeCompare(this.parseItemKey(b[0]).tag)
+                })
+
+            let drops = dropEntries.map(([itemKey, o]) => {
+                let { item, tag } = this.parseItemKey(itemKey)
+                let srcMap = stats.sources[itemKey] || {}
+                let sources = Object.entries(srcMap)
+                    .map(([block, sum]) => ({
+                        block,
+                        chance: sum / (stats.blocks[block] || 1)
+                    }))
+                    .sort((a, b) => b.chance !== a.chance ? b.chance - a.chance : a.block.localeCompare(b.block))
+                let drop = {
+                    itemid: item, chance: o.chance,
+                    averageCount: o.count / o.chance,
+                    sources
+                }
+                if (tag) drop.nbt = tag
+                return drop
+            })
+            if (drops.length > 0)
+                result.push({
+                    building,
+                    containers: Math.round(stats.containers),
+                    drops
+                })
+        }
+        return result
+    },
+    parseItemKey(itemKey) {
+        let idx = itemKey.indexOf('|')
+        if (idx < 0)
+            return { item: itemKey }
+        return {
+            item: itemKey.substring(0, idx),
+            tag: itemKey.substring(idx + 1)
+        }
+    },
+    conditionOutcomes(condition, resources) {
+        let totalFactor = 0
+        let result = {}
+        for (let part of condition.getValues()) {
+            let factor = part.getFactor()
+            if (factor <= 0) continue
+            let tableRl = `${part.getValue()}`
+            if (tableRl.length == 0) continue
+            totalFactor += factor
+
+            let tableOutcomes = this.lootTable(tableRl, resources)
+            for (let [itemKey, o] of Object.entries(tableOutcomes)) {
+                let add = { chance: o.chance * factor, count: o.count * factor }
+                let prev = result[itemKey]
+                if (prev) {
+                    result[itemKey] = {
+                        chance: prev.chance + add.chance,
+                        count: prev.count + add.count
+                    }
+                } else {
+                    result[itemKey] = add
+                }
+            }
+        }
+        if (totalFactor == 0) return {}
+        let averaged = {}
+        for (let [itemKey, o] of Object.entries(result))
+            averaged[itemKey] = {
+                chance: o.chance / totalFactor,
+                count: o.count / totalFactor
+            }
+
+        return averaged
+    },
+    readAll(reader) {
+        let sb = ''
+        let br = new java.io.BufferedReader(reader)
+        let line
+        while ((line = br.readLine()) !== null)
+            sb += `${line}\n`
+        br.close()
+        return sb
+    },
+    lootTable(id, resources) {
+        if (id in this.statCache)
+            return this.statCache[id]
+        let rl = this.$DataTools.fromName(id.replace(':', ':loot_tables/') + '.json')
+        let opt = resources.m_213713_(rl).orElse(null)
+        if (!opt) return {}
+        let root = JSON.parse(this.readAll(opt.m_215508_()))
+        let pools = root.pools ?? []
+        let result = {}
+        for (let pool of pools) {
+            if (typeof pool === 'object' && pool != null) {
+                let poolOutcomes = this.readPool(pool, resources)
+                for (let [itemKey, o] of Object.entries(poolOutcomes)) {
+
+                    let prev = result[itemKey]
+                    if (prev) {
+                        result[itemKey] = {
+                            chance: 1 - (1 - prev.chance) * (1 - o.chance),
+                            count: prev.count + o.count
+                        }
+                    } else {
+                        result[itemKey] = { chance: o.chance, count: o.count }
+                    }
+                }
+            }
+        }
+        this.statCache[id] = result
+        return result
+    },
+    readPool(pool, resources) {
+        let entries = pool.entries || []
+        let totalWeight = 0
+        for (let e of entries)
+            if (typeof e == 'object' && e != null)
+                totalWeight += e.weight
+        if (totalWeight <= 0) return {}
+
+        let perRoll = {}
+        for (let entry of entries) {
+            if (typeof entry !== 'object' || entry == null) continue
+            let chance = 1
+            entry.conditions?.forEach(v => {
+                if (v.condition == 'minecraft:random_chance')
+                    chance *= v.chance
+            })
+            let selected = entry.weight / totalWeight * chance
+            if (selected <= 0) continue
+            if (entry.type === 'minecraft:item') {
+                if (Client.getRegistryManager().getItem(entry.name)) {
+                    let nbt = []
+                    let count = 1
+                    entry.functions?.forEach(v => {
+                        if (v.function == 'minecraft:set_count') {
+                            let amount = typeof v.count == 'number' ? v.count : (v.count.min + v.count.max) / 2
+                            count = v.add ? count + amount : amount
+                        } else if (v.function == 'minecraft:set_nbt') {
+                            nbt.push(v.tag)
+                        }
+                    })
+                    let add = { chance: selected, count: selected * count }
+                    let itemKey = nbt.length > 0 ? `${entry.name}|${nbt.join(',')}` : entry.name
+                    let prev = perRoll[itemKey]
+                    if (prev)
+                        perRoll[itemKey] = {
+                            chance: prev.chance + add.chance,
+                            count: prev.count + add.count
+                        }
+                    else perRoll[itemKey] = add
+                }
+            }
+        }
+
+        let result = {}, min = pool.rolls.min, max = pool.rolls.max
+        for (let [itemKey, o] of Object.entries(perRoll)) {
+            let miss = 0
+            for (let rolls = min; rolls <= max; rolls++)
+                miss += Math.pow(1 - o.chance, rolls)
+            let chance = 1 - miss / (max - min + 1)
+            let expected = (min + max) / 2 * o.count
+            result[itemKey] = { chance, count: expected }
+        }
+        return result
+    },
+    lootPlacements(level) {
+        if (level) {
+            let buildings = this.getRegistry(level, this.$CustomRegistries.BUILDING_REGISTRY_KEY)
+            let parts = this.getRegistry(level, this.$CustomRegistries.PART_REGISTRY_KEY)
+            let palettes = this.getRegistry(level, this.$CustomRegistries.PALETTE_REGISTRY_KEY)
+            const getFamily = (id) => {
+                let [namespace, path] = id.split(':')
+                path = path.split('/').pop().replace(/_(90|180|270)$/, '')
+                if (path.startsWith('multi_'))
+                    path = path.replace(/_\d+$/, '')
+                return `${namespace}:${path}`
+            }
+            const groupKey = ref => JSON.stringify([
+                ref.getTop(), ref.getGround(), ref.getCellar(), ref.getFloor(), ref.getRange()])
+            const rangeLength = (range, minFloors, maxFloors) => {
+                if (range == null) return 1
+                const bounds = `${range}`.split(',')
+                if (bounds.length !== 2) return 1
+                const first = parseInt(bounds[0].trim(), 10)
+                const lastRaw = parseInt(bounds[1].trim(), 10)
+                if (isNaN(first) || isNaN(lastRaw)) return 1
+                let last = lastRaw
+                let f = first
+                if (f >= 0 && minFloors >= 0 && maxFloors >= 0) {
+                    last = Math.min(last, maxFloors)
+                    f = Math.max(f, minFloors)
+                }
+                return Math.max(0, last - f + 1)
+            }
+            const countParts = (building, references, parts, palettes, family) => {
+                if (!references) return
+                let alternatives = new Map()
+                for (let ref of references) {
+                    let k = groupKey(ref)
+                    alternatives.set(k, (alternatives.get(k) ?? 0) + 1)
+                }
+                for (let ref of references) {
+                    let part = parts.m_7745_(this.$DataTools.fromName(ref.getPart()))
+                    if (!part) continue
+                    let palette = part.getLocalPalette()
+                    if (palette == null && part.getRefPaletteName() != null)
+                        palette = palettes.m_7745_(this.$DataTools.fromName(part.getRefPaletteName()))
+                    if (!palette) continue
+                    let byCharacter = {}
+                    for (let entry of palette.getPaletteEntries()) {
+                        if (entry.getLoot() != null && entry.getBlock() != null && entry.getChr().length == 1) {
+                            let blockName = entry.getBlock().split('[')[0]
+                            if (blockName != null)
+                                byCharacter[entry.getChr()] = `${blockName}|${entry.getLoot()}`
+                        }
+                    }
+                    if (Object.keys(byCharacter).length > 0) {
+                        let repetitions = rangeLength(ref.getRange(), building.getMinFloors(), building.getMaxFloors())
+                        if (repetitions != 0) {
+                            let weight = repetitions / alternatives.get(groupKey(ref))
+                            for (let slice of part.getSlices()) {
+                                for (let s of slice) {
+                                    let container = byCharacter[s]
+                                    if (container) {
+                                        result[family][container] = (result[family][container] ?? 0) + weight
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let result = {}
+            let ids = new Set(Array.from(buildings.m_6566_()).map(v => `${v}`))
+            for (let id of ids) {
+                if (!/_(90|180|270)$/.test(`${id}`) || !ids.has(`${id}`.replace(/_(90|180|270)$/, ''))) {
+                    let building = buildings.m_7745_(this.$DataTools.fromName(id))
+                    if (building) {
+                        let family = getFamily(id)
+                        result[family] ??= {}
+                        countParts(building, building.getParts(), parts, palettes, family)
+                        countParts(building, building.getParts2(), parts, palettes, family)
+                    }
+                }
+            }
+            return result
+        }
+    }
+}
+
 const LootrPanel = {
     title: null, list: [], page: 1, step: 26,
     reset() { this.title = null, this.list = [], this.page = 1 },
@@ -1332,6 +1798,12 @@ class VisitedStore {
     /** 标记高亮开关（默认开） @returns {boolean} */
     getHighlight() { return !!this.getPref('highlight', true) }
     setHighlight(v) { return !!this.setPref('highlight', !!v) }
+    /** 建筑图标开关（默认开） @returns {boolean} */
+    getIconSwitch() { return !!this.getPref('icon', true) }
+    setIconSwitch(v) { return !!this.setPref('icon', !!v) }
+    /** 建筑区域开关（默认开） @returns {boolean} */
+    getLevelSwitch() { return !!this.getPref('level', true) }
+    setLevelSwitch(v) { return !!this.setPref('level', !!v) }
     /** 战利品展示模式（true=侧边栏，false=JEI；默认 JEI） @returns {boolean} */
     getOffline() { return !!this.getPref('offlineLoot', false) }
     setOffline(v) { return !!this.setPref('offlineLoot', !!v) }
@@ -1351,13 +1823,15 @@ const MarkerState = {
             // 小建筑
             state.texture = Hud.createTexture(16, 16, `lostradar_marker_${name}`)
                 .setGraphicsColor(0x000000).fillRect(0, 0, 16, 16)
-                .setGraphicsColor(state.color).drawRoundRect(-1, -1, 17, 17, 8, 8)
+                .setGraphicsColor(state.color)
+                .drawRoundRect(-1, -1, 17, 17, 8, 8)
                 .drawRoundRect(1, 1, 13, 13, 16, 16)
                 .update()
             // 大建筑
             state.largeTexture = Hud.createTexture(16, 16, `lostradar_marker_large_${name}`)
                 .setGraphicsColor(0x000000).fillRect(0, 0, 15, 15)
-                .setGraphicsColor(state.color).drawRoundRect(0, 0, 15, 15, 16, 16)
+                .setGraphicsColor(state.color)
+                .drawRoundRect(0, 0, 15, 15, 16, 16)
                 .drawRect(0, 0, 15, 15)
                 .update()
         }
@@ -1393,6 +1867,10 @@ class RadarMarker {
         /** @type {Draw2D} */ this.d2d = Hud.createDraw2D()
         /** @type {boolean} 渲染开关 */
         this.enabled = store.getHighlight()
+        /** @type {boolean} 图标开关 */
+        this.iconEnabled = store.getIconSwitch()
+        /** @type {boolean} 图标开关 */
+        this.levelEnabled = store.getLevelSwitch()
         /** @type {string} render方法名 */
         this.render = DeobfRef.methodName(ModImport.Renderable, 'render', 'method_25394', 'm_88315_')
     }
@@ -1405,13 +1883,29 @@ class RadarMarker {
         if (!this.enabled) this.clear()
         return this.enabled
     }
+    /** 切换图标开关 */
+    toggleIcon(v) {
+        this.iconEnabled = v ?? !this.iconEnabled
+        this.store.setIconSwitch(this.iconEnabled)
+        return this.iconEnabled
+    }
+    /** 切换区域开关 */
+    toggleLevel(v) {
+        this.levelEnabled = v ?? !this.levelEnabled
+        this.store.setLevelSwitch(this.levelEnabled)
+        return this.levelEnabled
+    }
     /**
      * 判断某区块的标记状态
      * @param {mcjty.lostradar.data.MapPalette$PaletteEntry} entry
      * @param {number} cx
      * @param {number} cz
      * @param {string} dim
-     * @returns {{state:MarkerStateDef, isLarge:boolean, level:number, temp: number}?}
+     * @returns {{
+     * state:MarkerStateDef, isLarge:boolean, level:number, temp: number, style:string, name:string,
+     * bounds:{minCX:number,minCZ:number,maxCX:number,maxCZ:number,
+     *  centerX:number,centerZ:number,width:number,height:number}?
+     * }?}
      */
     stateOf(entry, cx, cz, dim) {
         let buildings = Array.from(entry.buildings())
@@ -1424,10 +1918,14 @@ class RadarMarker {
         let state = registered
             ? visited ? MarkerState.REGISTERED_VISITED : MarkerState.REGISTERED_UNVISITED
             : visited ? MarkerState.UNREGISTERED_VISITED : MarkerState.UNREGISTERED_UNVISITED
+        let isLarge = entry.name().startsWith('multi_')
+        let bounds = isLarge ? utils.rectBounds(cx, cz, entry) : null
         return {
-            state, isLarge: entry.name().startsWith('multi_'),
+            state, isLarge, bounds,
             level: regionInfo ? regionInfo.level : 0,
-            temp: regionInfo.temp ?? 0
+            temp: regionInfo.temp ?? 0,
+            style: regionInfo.id,
+            name: entry.name()
         }
     }
     /**
@@ -1435,9 +1933,15 @@ class RadarMarker {
      * @param {MarkerStateDef} state 已算好的状态（由 rebuild 传入）
      * @param {number} temp 寒热
      * @param {number} level 级别
+     * @param {string} style 建筑归属
+     * @param {string} name 建筑id
+     * @param {{
+     *  minCX:number,minCZ:number,maxCX:number,maxCZ:number,
+     *  centerX:number,centerZ:number,width:number,height:number
+     * }?} bounds 大型建筑簇
      * @returns {Function}
      */
-    makeRender(isLarge, state, level, temp) {
+    makeRender(isLarge, state, level, temp, style, name, bounds) {
         const self = this
         return JavaWrapper.methodToJava((args) => {
             try {
@@ -1453,18 +1957,35 @@ class RadarMarker {
                 let half = (e.size / 2) * scale
                 let deg = isWorldMap ? 0 : isLocked ? 0 : -90 - (Player.getPlayer().getYaw() ?? 0)
 
-                let img = self.d2d.imageBuilder()
-                    .fromCustomImage(tex).alpha(isWorldMap ? 200 : 180)
+                // if (bounds) {
+                let wScale = bounds ? bounds.width / 16 : 1
+                let hScale = bounds ? bounds.height / 16 : 1
+                let cScale = Math.min(wScale, hScale)
+                let img = self.d2d.imageBuilder().fromCustomImage(tex)
+                    .alpha(isWorldMap ? 180 : 150)
                     .pos((localX - half) | 0, (localY - half) | 0)
-                    .size(Math.max(2, (half * 2) | 0), Math.max(2, (half * 2) | 0))
+                    .size(Math.max(2, (half * 2) | 0) * wScale, Math.max(2, (half * 2) | 0) * hScale)
                     .rotation(deg).rotateCenter(true)
                     .build()
                 img[self.render](graphics, 0, 0, 0)
-                if (level > 0) {
+                if (this.iconEnabled) {
+                    try {
+                        let icon = RadarTooltip.Icons[style][name]
+                        let building = self.d2d.imageBuilder().identifier(`deceasedcraft:textures/icons/${style}/${icon}.png`)
+                            .imagePos(0, 0).regionSize(64, 64).textureSize(64, 64)
+                            .rotation(deg).rotateCenter(true)
+                            .size(Math.max(2, (half * 2) | 0) * cScale, Math.max(2, (half * 2) | 0) * cScale)
+                            .align(img, 'CenterOnCenter', 'CenterOnCenter').build()
+                        building[self.render](graphics, 0, 0, 0)
+                    } catch (e) {
+                        _dev && FS.open('debug.txt').append(e + '\n')
+                    }
+                }
+                if (level > 0 && this.levelEnabled) {
                     let textColor = [0x0078d4, 0x00b294, 0xd83b01][temp + 1]
                     let text = self.d2d.textBuilder().text(RomanNumber[level])
-                        .color(textColor).scale(scale * (isLarge ? 1 : 0.8))
-                        .build().align(img, 'CenterOnCenter', 'CenterOnCenter')
+                        .color(textColor).scale(scale * (isLarge ? 1 : 0.8) * cScale)
+                        .align(img, 'CenterOnCenter', 'CenterOnCenter').build()
                     text[self.render](graphics, 0, 0, 0)
                 }
             } catch (err) { mclog(`[地图渲染管线] ${err}]`, 12) }
@@ -1499,9 +2020,9 @@ class RadarMarker {
                 if (!entry) continue
                 let st = this.stateOf(entry, cx, cz, dim)
                 if (!st) continue
-                if (NAME_FILTER && !NAME_FILTER.test(utils.transkey(entry.translatableKey())))
+                if (NAME_FILTER && !NAME_FILTER.test(entry.name() + '|' + utils.transkey(entry.translatableKey())))
                     continue
-                want.set(k, { entry, isLarge: st.isLarge, state: st.state, level: st.level, temp: st.temp })
+                want.set(k, { entry, ...st })
             }
         }
         // 移除不在 want 的
@@ -1512,11 +2033,14 @@ class RadarMarker {
             }
         }
         // 添加新增的
-        for (let [k, { entry, isLarge, state, level, temp }] of want) {
+        for (let [k, { entry, isLarge, state, level, temp, style, name, bounds }] of want) {
             if (this.elements.has(k)) continue
             let [cx, cz] = k.split(',').map(Number)
+            if (bounds && (cx !== bounds.minCX || cz !== bounds.minCZ))
+                continue
             let size = isLarge ? 16 : 14
-            let el = this.overlay.add(cx, cz, state.color, size, isLarge, this.makeRender(isLarge, state, level, temp))
+            let el = this.overlay.add(cx, cz, state.color, size, isLarge,
+                this.makeRender(isLarge, state, level, temp, style, name, bounds))
             this.elements.set(k, el)
         }
     }
@@ -1556,6 +2080,103 @@ class RadarTooltip {
             name: '§c荒地§8 | §c☢️☢️☢️☢️§8 | §c🌡辐射警告'
         }
     }
+    static Icons = {
+        suburb_residential: {
+            multi_communitycenter: "community_center",
+            building_gasstation: "gas_station",
+            multi_policestation: "police_station",
+            multi_polyclinic: "polyclinic",
+            building_residentiala: "suburb_a",
+            building_residentialb: "suburb_b",
+            building_residentialc: "suburb_c",
+            building_residentiald: "suburb_d",
+            multi_residentiale: "suburb_e",
+            multi_residentialf: "suburb_f",
+            multi_residentialsurvivor: "survivorhouse"
+        },
+        highrise_office: {
+            building_officebank: "bank",
+            multi_workshop: "car_workshop",
+            multi_courtyardofficetower: "courtyard_office",
+            multi_filmworkstower: "filmworks_tower",
+            multi_timbertower: "hybrid_timber_tower",
+            building_office1a: "office_1a",
+            building_office1b: "office_1b",
+            building_office2a: "office_2a",
+            building_office2b: "office_2b",
+            building_office3a: "office_3a",
+            building_office3b: "office_3b",
+            building_office3c: "office_3c",
+            building_office4: "office_4",
+            building_office5: "office_5",
+            building_policeoffice1: "police_office",
+            multi_officethefirst: "the_first"
+        },
+        highrise_residential: {
+            building_apartmentsmalla: "apartment_a",
+            building_apartmentsmallb: "apartment_b",
+            building_apartmentsmallbbroken: "apartment_bdamaged",
+            building_apartmentsmallc: "apartment_c",
+            building_apartmentsmallcbroken: "apartment_cdamaged",
+            building_apartmentsmalld: "apartment_d",
+            building_apartmentsmallabroken: "damaged_apartment_a",
+            multi_hospitaldamaged: "damaged_hospital",
+            multi_flatapartment: "large_apartment",
+            multi_flatmedium: "medium_apartment",
+            multi_oasiscondo: "oasis_condominium",
+            multi_policeapartment: "police_apartment",
+            multi_taigaresidence: "taiga_residence",
+            multi_verticalschool: "vertical_school"
+        },
+        highrise_hotel: {
+            multi_casino: "casino",
+            multi_gallery: "gallery",
+            building_hotela: "hotel_a",
+            building_hotelb: "hotel_b",
+            building_hotelc: "hotel_c",
+            building_hoteld: "hotel_d",
+            building_premiumclothstore: "premium_cloth_shop",
+            multi_thering: "ring",
+            multi_sunkenclub: "sunken_club",
+            multi_sunkenmonumentpark: "sunken_park"
+        },
+        retail_district: {
+            multi_cafe: "cafeteria",
+            building_clothstore: "cloth_store",
+            multi_convenientstore: "convenience_store",
+            building_fastfood: "fastfood_restaurant",
+            building_flowershop: "flower_store",
+            multi_gunstore: "gun_store",
+            multi_hospital: "hospital",
+            building_hardwarestorece: "hardware_storece",
+            building_hardwarestoreie: "hardwarestore_ie",
+            building_hardwarestorecedamaged: "hardwarestore_iedamaged",
+            multi_gasstation: "medium_gas_station",
+            building_restaurantsushi: "sushi_restaurant",
+            multi_terraceplaza: "terrace_plaza_mall"
+        },
+        wasteland: {
+            multi_alienresearch: "abandoned_hangar",
+            multi_airforcebase: "abandoned_hangar",
+            multi_laboratory: "c07_laboratory",
+            building_factorya: "factory_a",
+            building_factoryb: "factory_b",
+            building_factorycdamaged: "factory_cdamaged",
+            multi_arcfurnace: "foundry",
+            multi_militarybase: "military_base",
+            multi_militaryradiocamp: "militery_radio_camp",
+            multi_nuclearpowerplant: "nuclear_power_plant",
+            building_processingunita: "processing_unit",
+            multi_pumpjack: "pumpjack_site",
+            multi_storageyard: "storage_yard",
+            building_warehousea: "warehouse_a",
+            building_warehouseadamaged: "factory_adamaged",
+            building_warehouseb: "warehouse_b",
+            building_warehousebdamaged: "warehouse_bdamaged",
+            building_wastelandgasstation: "wasteland_gas_station",
+            multi_workerquarters: "workers_quarters"
+        },
+    }
     /** @param {VisitedStore} store */
     constructor(store) { /** @type {VisitedStore} */ this.store = store }
     /**
@@ -1583,8 +2204,8 @@ class RadarTooltip {
         lines.push(` §8-§7 去过: ${visited ? '§a已去过' : '§c未去过'}`)
         lines.push(`§8[§6H键§8] ${marker.enabled ? '显示标记' : '隐藏标记'}`)
         lines.push(`§8[§6Shift+左键§8] ${visited ? '取消标记' : '标记去过'}`)
-        if (JEIAPI.inited)
-            lines.push(`§8[§6Alt+左键§8] ${JEIAPI.isOffline() ? '侧边战利品' : 'JEI战利品'}`)
+        lines.push(`§8[§6Alt+左键§8] 跳转JEI`)
+        // buildings.forEach(v => { lines.push(`${v}`) })
         return lines
     }
     /**
@@ -1682,12 +2303,11 @@ function main() {
         marker.rebuild(pcx, pcz, dim)
     }
 
-    screen_listener = JsMacros.on('OpenScreen', JavaWrapper.methodToJava(() => {
+    listenters['GuiMap'] = JsMacros.on('OpenScreen', JavaWrapper.methodToJava(() => {
         const screen = Hud.getOpenScreen()
         bus.remove(filter_listener)
         tipDraw = null
         if (screen && Reflection.getClassName(screen) == 'xaero.map.gui.GuiMap') {
-            JEIAPI.init()
             DCAdvancement.loads()
             let guimap = new WorldMap(screen)
             let tipRegion = { x: 0, y: 0, width: guimap.width, height: guimap.height }
@@ -1707,19 +2327,12 @@ function main() {
             }
             tipDraw = new Draw2DUtils(tipRegion)
             screen.addDraw2D(tipDraw.target, 0, 0, 0, 0)
-            let btns = [
+            let btns = []
+            btns.push(
                 new Button(tipDraw.target, {
-                    x: 30, y: 8, width: 20, height: 16,
-                    enabled: (self) => JEIAPI.isOffline(), text: (self) => self.enabled ? '侧边' : 'ALI',
-                    onClick: (self, event) => { JEIAPI.toggleOffline(); self.update() },
-                    onHover: (self, event) => tipDraw.tooltips = [{
-                        tips: ['战利品展示模式', `  §8-§f 当前模式: ${self.enabled ? '侧边栏' : 'JEI'}`]
-                    }]
-                }).buildandAdd(),
-                new Button(tipDraw.target, {
-                    x: 55, y: 8, width: 20, height: 16,
+                    x: 30 + btns.length * 25, y: 8, width: 20, height: 16,
                     enabled: (self) => marker.enabled,
-                    text: (self) => self.enabled ? '高亮' : '隐藏',
+                    text: (self) => `${self.enabled ? '§a' : '§c'}高亮`,
                     onClick: (self, event) => {
                         let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
                         let key = `${cx},${cz}`, dim = World.getDimension()
@@ -1728,10 +2341,55 @@ function main() {
                         marker.rebuild(cx, cz, dim, true)
                     },
                     onHover: (self, event) => {
-                        tipDraw.tooltips = [{ tips: [`§8[§6H§8]§f 当前模式: ${self.enabled ? '高亮' : '隐藏'}`] }]
+                        tipDraw.tooltips = [{ tips: [`§8[§6H§8]§f 当前模式: ${self.enabled ? '高亮' : '隐藏'}建筑标记`] }]
+                    }
+                }).buildandAdd()
+            )
+            btns.push(
+                new Button(tipDraw.target, {
+                    x: 30 + btns.length * 25, y: 8, width: 20, height: 16,
+                    enabled: (self) => marker.iconEnabled,
+                    text: (self) => `${self.enabled ? '§a' : '§c'}图标`,
+                    onClick: (self, event) => {
+                        let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
+                        let key = `${cx},${cz}`, dim = World.getDimension()
+                        marker.toggleIcon()
+                        self.update()
+                        marker.rebuild(cx, cz, dim, true)
+                    },
+                    onHover: (self, event) => {
+                        tipDraw.tooltips = [{ tips: [`§f 当前模式: ${self.enabled ? '显示' : '隐藏'}小图标`] }]
                     }
                 }).buildandAdd(),
-            ]
+            )
+            btns.push(
+                new Button(tipDraw.target, {
+                    x: 30 + btns.length * 25, y: 8, width: 20, height: 16,
+                    enabled: (self) => marker.levelEnabled,
+                    text: (self) => `${self.enabled ? '§a' : '§c'}区域`,
+                    onClick: (self, event) => {
+                        let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
+                        let key = `${cx},${cz}`, dim = World.getDimension()
+                        marker.toggleLevel()
+                        self.update()
+                        marker.rebuild(cx, cz, dim, true)
+                    },
+                    onHover: (self, event) => {
+                        tipDraw.tooltips = [{ tips: [`§f 当前模式: ${self.enabled ? '显示' : '隐藏'}区域等级标识`] }]
+                    }
+                }).buildandAdd()
+            )
+            btns.push(
+                new Button(tipDraw.target, {
+                    x: 30 + btns.length * 25, y: 8, width: 20, height: 16,
+                    enabled: (self) => JEIAPI.isOffline(),
+                    text: (self) => `${!self.enabled ? '§a' : '§c'}JEI`,
+                    onClick: (self, event) => { JEIAPI.toggleOffline(); self.update() },
+                    onHover: (self, event) => {
+                        tipDraw.tooltips = [{ tips: [`§f 当前模式: ${self.enabled ? '侧边栏展示' : 'JEI查看'}战利品`] }]
+                    }
+                }).buildandAdd()
+            )
 
             // ==================== 按键监听 ====================
             /** @type {string?} 上次查询的区块 key */
@@ -1765,9 +2423,17 @@ function main() {
                         if (entry) {
                             let buildings = Array.from(entry.buildings())
                             if (buildings.length > 0) {
-                                let ids = buildings.map(x => `${x}`.replace(entry.name(), 'chests') + '/')
-                                let callback = (v) => ids.some(x => `${v}`.startsWith(x))
-                                if (!JEIAPI.show(callback) && Object.keys(JEIAPI.localRecipes).length > 0) {
+                                let callback = (v) => {
+                                    let type = Reflection.getClassName(v)
+                                    if (type == 'com.bawnorton.dcsharp.client.compat.lostcities.jei.LostCitiesLootRecipe') {
+                                        return `${v.building()}`.includes(entry.name())
+                                    } else if (type == 'com.yanny.ali.jei.compatibility.jei.RecipeHolder') {
+                                        return buildings.some(x =>
+                                            `${v.type().id()}`.includes(`${x}`.replace(entry.name(), 'chests') + '/'))
+                                    }
+                                    return buildings.some(x => `${v.building}`.includes(entry.name()))
+                                }
+                                if (JEIAPI.isOffline() || !JEIAPI.show(callback) > 0) {
                                     LootrPanel.reset()
                                     LootrPanel.title = `§6战利品信息: ${utils.transkey(entry.translatableKey())}`
                                     LootrPanel.list = JEIAPI.pretty(callback)
@@ -1784,7 +2450,7 @@ function main() {
         }
     }))
     let latest_interact = ''
-    interact_listener = JsMacros.on("InteractBlock", JavaWrapper.methodToJava((e, ctx) => {
+    listenters['BuildingRegister'] = JsMacros.on("InteractBlock", JavaWrapper.methodToJava((e, ctx) => {
         if (e.offhand) return
         let id = `${e.block.getId()}`
         let catalog = 'deceasedcraft:building_catalog'
@@ -1852,12 +2518,9 @@ const visitedStore = new VisitedStore(
 )
 const radarTooltip = new RadarTooltip(visitedStore)
 // ==================== 主逻辑 ====================
-/** @type {string?} OpenScreen 监听 id */
-let screen_listener = null
+let listenters = {}
 /** @type {string?} filter_listener 监听 id */
 let filter_listener = null
-/** @type {string?} InteractBlock 监听 id */
-let interact_listener = null
 /** @type {string?} 上次记录的玩家所在区块 key（自动记录用） */
 let last_player_key = null
 /** @type {XaeroOverlayManager?} */
@@ -1874,8 +2537,9 @@ try {
 } catch { toggleEnabled() }
 
 if (isEnabled()) {
-    bus.start()
     MarkerState.init()
+    JEIAPI.init()
+    bus.start()
     main()
     _listener.step = 5
     _listener.on(() => {
@@ -1890,7 +2554,6 @@ if (isEnabled()) {
         teardown()
         bus?.stop()
         Hud?.clearDraw2Ds()
-        screen_listener && JsMacros.off(screen_listener)
-        interact_listener && JsMacros.off(interact_listener)
+        Object.keys(listenters).forEach(v => JsMacros.off(listenters[v]))
     }
 }

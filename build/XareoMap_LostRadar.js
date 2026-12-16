@@ -14,9 +14,12 @@
 // 更新内容: v1.9 修复ALI缓存路径异常，添加预览战利品模式切换按钮，优化建筑注册提示条件
 // 更新内容: v2.0 移除ALI兼容，改为使用dcsharp模组建筑战利品表
 // 更新内容: v2.1 调用DCTweaks图标材质，合并大建筑标记，恢复ALI兼容
+// 更新内容: v2.2 添加光标换区块查询冷却，缓存雷达数据和大建筑区块簇，以降低BFS查询性能消耗
 
+/** 渲染半径（区块） */
+const MARKER_RADIUS = 30
 /** 正则过滤 */
-const NAME_FILTER = null
+let NAME_FILTER = null
 // NAME_FILTER = /multi_/ // 仅大建筑
 
 const scriptName = file.getName().replace(/\.(js|ts)$/, '')
@@ -967,15 +970,19 @@ class Draw2DUtils {
 const utils = {
     /** @returns {ClientLevel} 世界level */
     level() { return World.getRaw() },
-    /** @returns {string?} "cx,cz" 获取玩家当前所在区块 key */
-    getChunkKey() {
-        let c = Player.getPlayer()?.getChunk();
-        return c ? `${c.getChunkX()},${c.getChunkZ()}` : null
-    },
     /** @returns {string} 国际化翻译 */
     transkey(key) { return Chat.createTextHelperFromTranslationKey(key).getString().trim() },
+    radarCache: new Map(),
     /** @return {mcjty.lostradar.data.MapPalette$PaletteEntry} */
-    getRadarData(x, z, level) { return ClientMapData.getPaletteEntry(level ?? this.level(), new ChunkPos(x, z)) },
+    getRadarData(x, z, level) {
+        let key = `${World.getWorldIdentifier()}|${World.getDimension()}|${x},${z}`
+        if (this.radarCache.has(key))
+            return this.radarCache.get(key)
+        let data = ClientMapData.getPaletteEntry(level ?? this.level(), new ChunkPos(x, z))
+        if (data)
+            this.radarCache.set(key, data)
+        return data
+    },
     /**
      * 获取包含 (cx,cz) 的单栋大型建筑全部区块 key；普通建筑返回自身
      * @param {number} cx @param {number} cz
@@ -993,89 +1000,90 @@ const utils = {
                 list.push(`${x},${z}`)
         return list
     },
+    rectCache: {},
+    toBounds(r) {
+        const blockMinX = r.minCX << 4, blockMinZ = r.minCZ << 4
+        const blockMaxX = (r.maxCX + 1) << 4, blockMaxZ = (r.maxCZ + 1) << 4
+        return {
+            minCX: r.minCX, minCZ: r.minCZ, maxCX: r.maxCX, maxCZ: r.maxCZ,
+            centerX: (blockMinX + blockMaxX) / 2,
+            centerZ: (blockMinZ + blockMaxZ) / 2,
+            width: blockMaxX - blockMinX,
+            height: blockMaxZ - blockMinZ,
+        }
+    },
     /**
      * 大型建筑矩形包围盒
      * @param {number} cx @param {number} cz @param {any} entry
-     * @returns {{minCX:number,minCZ:number,maxCX:number,maxCZ:number,
-     *            centerX:number,centerZ:number,width:number,height:number}|null}
+     * @returns {{
+     *  minCX:number,minCZ:number,maxCX:number,maxCZ:number,
+     *  centerX:number,centerZ:number,width:number,height:number
+     * }|null}
      */
     rectBounds(cx, cz, entry) {
-        const name = entry.name()
-        const level = utils.level()
-        const area = entry.buildings().size()
-        if (!area) return null
-
+        let dim = World.getWorldIdentifier() + '|' + World.getDimension()
+        let name = entry.name()
+        let level = utils.level()
+        let area = entry.buildings().size()
+        let toKey = (pos) => `${dim}|${name}|${pos}`
+        // 簇签名：排序后的区块 key（顺序无关）
+        let sig = toKey(`${cx},${cz}`)
+        if (sig in this.rectCache)
+            return this.toBounds(this.rectCache[sig])
         const same = (x, z) => {
-            const e = this.getRadarData(x, z, level)
+            let e = this.getRadarData(x, z, level)
             return e && e.name() === name
         }
         if (!same(cx, cz)) return null
 
-        // 大建筑最大 7x7，BFS 半径 8 足够扫全，同时防止无限扩展
-        const BFS_RADIUS = 8
-        const visited = new Set([`${cx},${cz}`])
-        const queue = [[cx, cz]]
+        // BFS 扫簇（必须先做，才能算签名）
+        let visited = new Set([`${cx},${cz}`])
+        let queue = [[cx, cz]]
         while (queue.length) {
-            const [x, z] = queue.shift()
-            for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-                const nx = x + dx, nz = z + dz
-                if (Math.abs(nx - cx) > BFS_RADIUS || Math.abs(nz - cz) > BFS_RADIUS) continue
-                const nk = `${nx},${nz}`
-                if (visited.has(nk)) continue
-                if (!same(nx, nz)) continue
-                visited.add(nk)
-                queue.push([nx, nz])
+            let [x, z] = queue.shift()
+            for (let [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                let nx = x + dx, nz = z + dz, nk = `${nx},${nz}`
+                if (visited.has(nk) || !same(nx, nz)) continue
+                visited.add(nk); queue.push([nx, nz])
             }
         }
 
-        // 簇区块数不是单栋 area 的整数倍 → 数据不完整，保守返回 null
-        if (visited.size % area !== 0) return null
+        // 切分（只做一次）
+        let total = visited.size
+        let N = total / area
+        if (total % area != 0) return
+        let cells = Array.from(visited)
+            .map(k => k.split(',').map(Number))
+            .sort((a, b) => a[0] - b[0] || a[1] - b[1])   // 固定顺序
+        let has = (x, z) => visited.has(`${x},${z}`)
 
-        const cells = Array.from(visited).map(k => k.split(',').map(Number))
-        const has = (x, z) => visited.has(`${x},${z}`)
-
-        const toBounds = (minCX, minCZ, maxCX, maxCZ) => {
-            const blockMinX = minCX << 4, blockMinZ = minCZ << 4
-            const blockMaxX = (maxCX + 1) << 4, blockMaxZ = (maxCZ + 1) << 4
-            return {
-                minCX, minCZ, maxCX, maxCZ,
-                centerX: (blockMinX + blockMaxX) / 2,
-                centerZ: (blockMinZ + blockMaxZ) / 2,
-                width: blockMaxX - blockMinX,
-                height: blockMaxZ - blockMinZ,
-            }
-        }
-
-        const total = visited.size
-        const N = total / area
-        const xs = cells.map(c => c[0]), zs = cells.map(c => c[1])
-        const minX = Math.min(...xs), maxX = Math.max(...xs)
-        const minZ = Math.min(...zs), maxZ = Math.max(...zs)
-
-        // N == 1：整簇即单栋矩形（必须无空洞）
-        if (N === 1) {
+        if (N == 1) {
+            let xs = cells.map(c => c[0]), zs = cells.map(c => c[1])
+            let minX = Math.min(...xs), maxX = Math.max(...xs)
+            let minZ = Math.min(...zs), maxZ = Math.max(...zs)
             for (let x = minX; x <= maxX; x++)
                 for (let z = minZ; z <= maxZ; z++)
-                    if (!has(x, z)) return null
-            return toBounds(minX, minZ, maxX, maxZ)
+                    if (!has(x, z)) { this.rectCache[sig] = null; return null }
+            let bounds = { minCX: minX, minCZ: minZ, maxCX: maxX, maxCZ: maxZ }
+            Array.from(visited).forEach(v => this.rectCache[toKey(v)] = bounds)
+            return this.toBounds(bounds)
         }
 
-        // N > 1：枚举 area 的因数对 (w,h)，尝试切出 N 个互斥矩形
-        const pairs = []
+        let pairs = []
         for (let w = 1; w <= area; w++) {
             if (area % w !== 0) continue
             pairs.push([w, area / w])
         }
         pairs.sort((a, b) => b[0] - a[0])
 
-        const occupied = new Set()
-        const rects = []
-        for (const [w, h] of pairs) {
+        let occupied = new Set()
+        let rects = []
+        for (let [w, h] of pairs) {
             rects.length = 0
             occupied.clear()
             let okAll = true
-            for (const [x0, z0] of cells) {
-                const k0 = `${x0},${z0}`
+            for (let [x0, z0] of cells) {
+                let k0 = `${x0},${z0}`
                 if (occupied.has(k0)) continue
                 let placed = false
                 for (let x1 = x0 - w + 1; x1 <= x0 && !placed; x1++) {
@@ -1083,7 +1091,7 @@ const utils = {
                         let ok = true
                         for (let x = x1; x < x1 + w && ok; x++)
                             for (let z = z1; z < z1 + h; z++) {
-                                const kk = `${x},${z}`
+                                let kk = `${x},${z}`
                                 if (!has(x, z) || occupied.has(kk)) { ok = false; break }
                             }
                         if (!ok) continue
@@ -1100,8 +1108,13 @@ const utils = {
         }
 
         if (rects.length !== N) return null
-        const hit = rects.find(r => cx >= r.minCX && cx <= r.maxCX && cz >= r.minCZ && cz <= r.maxCZ)
-        return hit ? toBounds(hit.minCX, hit.minCZ, hit.maxCX, hit.maxCZ) : null
+        for (let r of rects) {
+            for (let x = r.minCX; x <= r.maxCX; x++)
+                for (let z = r.minCZ; z <= r.maxCZ; z++)
+                    this.rectCache[toKey(`${x},${z}`)] = r
+        }
+        let hit = rects.find(r => cx >= r.minCX && cx <= r.maxCX && cz >= r.minCZ && cz <= r.maxCZ)
+        return hit ? this.toBounds(hit) : null
     },
     /**
      * 标记某区块所属建筑簇为已去过
@@ -1801,8 +1814,8 @@ class VisitedStore {
     /** 建筑图标开关（默认开） @returns {boolean} */
     getIconSwitch() { return !!this.getPref('icon', true) }
     setIconSwitch(v) { return !!this.setPref('icon', !!v) }
-    /** 建筑区域开关（默认开） @returns {boolean} */
-    getLevelSwitch() { return !!this.getPref('level', true) }
+    /** 建筑区域开关（默认关） @returns {boolean} */
+    getLevelSwitch() { return !!this.getPref('level', false) }
     setLevelSwitch(v) { return !!this.setPref('level', !!v) }
     /** 战利品展示模式（true=侧边栏，false=JEI；默认 JEI） @returns {boolean} */
     getOffline() { return !!this.getPref('offlineLoot', false) }
@@ -1873,6 +1886,8 @@ class RadarMarker {
         this.levelEnabled = store.getLevelSwitch()
         /** @type {string} render方法名 */
         this.render = DeobfRef.methodName(ModImport.Renderable, 'render', 'method_25394', 'm_88315_')
+        /** @type {number} 最后重建时间 */
+        this.lastRebuild = 0
     }
     /** 清空所有标记 */
     clear() { this.overlay.clear(); this.elements.clear(); this.lastSyncKey = null }
@@ -1955,7 +1970,7 @@ class RadarMarker {
                 let isLocked = (RadarMarker.ClientUtils?.getEffectiveNorthLocked(mapSize / 2, 0))
                     || (RadarMarker.Settings?.getLockNorth && RadarMarker.Settings.getLockNorth(mapSize / 2, shape))
                 let half = (e.size / 2) * scale
-                let deg = isWorldMap ? 0 : isLocked ? 0 : -90 - (Player.getPlayer().getYaw() ?? 0)
+                let deg = isWorldMap ? 0 : isLocked ? 0 : -90 - (Player.getPlayer()?.getYaw() ?? 0)
 
                 // if (bounds) {
                 let wScale = bounds ? bounds.width / 16 : 1
@@ -1971,7 +1986,8 @@ class RadarMarker {
                 if (this.iconEnabled) {
                     try {
                         let icon = RadarTooltip.Icons[style][name]
-                        let building = self.d2d.imageBuilder().identifier(`deceasedcraft:textures/icons/${style}/${icon}.png`)
+                        let path = icon.indexOf('/') >= 0 ? icon : `${style}/${icon}`
+                        let building = self.d2d.imageBuilder().identifier(`deceasedcraft:textures/icons/${path}.png`)
                             .imagePos(0, 0).regionSize(64, 64).textureSize(64, 64)
                             .rotation(deg).rotateCenter(true)
                             .size(Math.max(2, (half * 2) | 0) * cScale, Math.max(2, (half * 2) | 0) * cScale)
@@ -2003,9 +2019,10 @@ class RadarMarker {
     rebuild(ccx, ccz, dim, force = false, radius) {
         DCAdvancement.loads()
         let syncKey = `${dim}|${ccx},${ccz}`
-        if (!force && syncKey === this.lastSyncKey) return
+        let now = Date.now()
+        if (!force && syncKey === this.lastSyncKey && now - this.lastRebuild > 500) return
         this.lastSyncKey = syncKey
-
+        this.lastRebuild = now
         if (!this.enabled) return this.clear()
         if (force)
             this.overlay.clear(), this.elements.clear()
@@ -2036,8 +2053,11 @@ class RadarMarker {
         for (let [k, { entry, isLarge, state, level, temp, style, name, bounds }] of want) {
             if (this.elements.has(k)) continue
             let [cx, cz] = k.split(',').map(Number)
-            if (bounds && (cx !== bounds.minCX || cz !== bounds.minCZ))
-                continue
+            if (isLarge) {
+                // 大建筑：必须 bounds 有效，且只在左上角画一个标记
+                if (!bounds) continue
+                if (cx !== bounds.minCX || cz !== bounds.minCZ) continue
+            }
             let size = isLarge ? 16 : 14
             let el = this.overlay.add(cx, cz, state.color, size, isLarge,
                 this.makeRender(isLarge, state, level, temp, style, name, bounds))
@@ -2147,7 +2167,7 @@ class RadarTooltip {
             building_fastfood: "fastfood_restaurant",
             building_flowershop: "flower_store",
             multi_gunstore: "gun_store",
-            multi_hospital: "hospital",
+            multi_hospital: "highrise_residential/damaged_hospital",
             building_hardwarestorece: "hardware_storece",
             building_hardwarestoreie: "hardwarestore_ie",
             building_hardwarestorecedamaged: "hardwarestore_iedamaged",
@@ -2295,13 +2315,6 @@ class Button {
 function main() {
     overlay = new XaeroOverlayManager().register()
     marker = new RadarMarker(overlay, visitedStore)
-
-    // 从当前玩家位置初始化一次
-    let pk = utils.getChunkKey()
-    if (pk) {
-        let [pcx, pcz] = pk.split(',').map(Number), dim = World.getDimension()
-        marker.rebuild(pcx, pcz, dim)
-    }
 
     listenters['GuiMap'] = JsMacros.on('OpenScreen', JavaWrapper.methodToJava(() => {
         const screen = Hud.getOpenScreen()
@@ -2494,8 +2507,6 @@ function teardown() {
 }
 
 // ==================== 全局实例 ====================
-/** 渲染半径（区块） */
-const MARKER_RADIUS = 25
 const bus = new EventBus()
 const visitedStore = new VisitedStore(
     // 读取路径（按优先级：存档内新路径 → 带存档 ID 旧路径 → 通用旧路径）
@@ -2543,12 +2554,15 @@ if (isEnabled()) {
     main()
     _listener.step = 5
     _listener.on(() => {
-        const playerKey = utils.getChunkKey()
-        if (playerKey != null && playerKey !== last_player_key) {
+        let chunk = Player.getPlayer()?.getChunk()
+        if (!chunk) return
+        let x = chunk.getChunkX(), z = chunk.getChunkZ()
+        let dim = World.getDimension()
+        let playerKey = `${World.getWorldIdentifier()}|${dim}|${x},${z}`
+        if (playerKey !== last_player_key) {
+            let isWorldChange = !playerKey.startsWith(last_player_key?.split('|')[0])
             last_player_key = playerKey
-            const [pcx, pcz] = playerKey.split(',').map(Number)
-            const dim = World.getDimension()
-            marker?.rebuild(pcx, pcz, dim, true, 5)
+            marker?.rebuild(x, z, dim, true, isWorldChange ? 30 : 5)
         }
     }).offHandle = () => {
         teardown()

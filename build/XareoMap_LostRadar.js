@@ -1176,10 +1176,17 @@ const JEIAPI = {
     },
     isOffline() { return visitedStore.getOffline() },
     toggleOffline(v) { return visitedStore.setOffline(v ?? !this.isOffline()) },
+    getJeiRuntime() {
+        try {
+            return DeobfRef.type('mezz.jei.common.Internal')?.getJeiRuntime()
+        } catch {
+            return null
+        }
+    },
     init() {
         if (this.mode) return this
-        this.jei = DeobfRef.type('mezz.jei.common.Internal')?.getJeiRuntime()
-        if (!this.jei) return // 未安装JEI
+        this.jei = this.getJeiRuntime()
+        if (!this.jei) return this
         let types = Object.fromEntries(Array.from(this.jei.getJeiHelpers()
             .getAllRecipeTypes().toArray()).map(v => [`${v.getUid()}`, v]))
         this.recipeManager = this.jei.getRecipeManager()
@@ -1277,7 +1284,7 @@ const JEIAPI = {
     },
     load() { return FS.exists(this.path) ? JSON.parse(FS.open(this.path).read()) : [] },
     save() {
-        if (this.recipes.length == 0 || FS.exists(this.path)) return
+        if (FS.exists(this.path)) return
         let results = []
         if (this.mode == 'dcsharp') {
             results = Array.from(this.recipes).map(recipe => {
@@ -1374,7 +1381,7 @@ const LostCitiesLootIndex = {
             for (let i of server.m_129784_())
                 if (`${i.m_135782_()}` == dim) return server.m_129880_(i)
         } catch {
-            return World.getRaw()
+            return null
         }
     },
     getRegistry(level, key) { return level?.m_9598_()?.m_175515_(key) },
@@ -2549,11 +2556,11 @@ try {
 
 if (isEnabled()) {
     MarkerState.init()
-    JEIAPI.init()
     bus.start()
     main()
     _listener.step = 5
     _listener.on(() => {
+        JEIAPI.init()
         let chunk = Player.getPlayer()?.getChunk()
         if (!chunk) return
         let x = chunk.getChunkX(), z = chunk.getChunkZ()

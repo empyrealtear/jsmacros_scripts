@@ -1,6 +1,6 @@
 // 脚本名称: 失落城市雷达数据
 // 功能介绍: 在Xaero世界地图上显示失落城市雷达数据
-// 依赖模组: jsmacros、Xaero地图(Xaero's World Map、MiniMap)、失落城市雷达(LostRadar)、DeceasedCraft# (亡者5.11.21更新)
+// 依赖模组: jsmacros、Xaero地图(Xaero's World Map、MiniMap)、失落城市雷达(LostRadar)
 // 按键绑定：地图界面（H键 显示/隐藏标记、Shift+左键 添加/取消标记、Alt+左键 跳转到建筑战利品表）
 // 更新内容: v1.0 初始化脚本
 // 更新内容: v1.1 自动记录停留过的建筑区块，允许添加为常驻服务脚本，修复未正确获取维度名

@@ -15,12 +15,17 @@
 // 更新内容: v2.0 移除ALI兼容，改为使用dcsharp模组建筑战利品表
 // 更新内容: v2.1 调用DCTweaks图标材质，合并大建筑标记，恢复ALI兼容
 // 更新内容: v2.2 添加光标换区块查询冷却，缓存雷达数据和大建筑区块簇，以降低BFS查询性能消耗
+// 更新内容: v2.3 添加排除未生成区块开关参数、地图界面鼠标移动区块步长
 
 /** 渲染半径（区块） */
 const MARKER_RADIUS = 30
-/** 正则过滤 */
+/** 排除未生成区块，开启则跳过地图未记录过的区块 */
+const EXCLUDE_UNLOADED_CHUNKS = false
+/** 鼠标移动最少区块数，离上次触发刷新坐标距离低于步长不触发雷达刷新 */
+const MOUSE_MOVE_MIN_CHUNK_STEP = 3
+/** 正则过滤，通过名称与建筑id过滤出需要展示的建筑标记 */
 let NAME_FILTER = null
-// NAME_FILTER = /multi_/ // 仅大建筑
+// NAME_FILTER = /multi_/ // 仅显示多区块建筑
 
 const scriptName = file.getName().replace(/\.(js|ts)$/, '')
 const _session = `${scriptName}:session`
@@ -2037,9 +2042,14 @@ class RadarMarker {
         let want = new Map()
         let clientLevel = utils.level()
         let RADIUS = radius ?? MARKER_RADIUS
+        let screen = Hud.getOpenScreen()
+        let worldmap = EXCLUDE_UNLOADED_CHUNKS && screen
+            && Reflection.getClassName(screen) == 'xaero.map.gui.GuiMap'
+            ? new WorldMap(screen) : null
         for (let dx = -RADIUS; dx <= RADIUS; dx++) {
             for (let dz = -RADIUS; dz <= RADIUS; dz++) {
                 let cx = ccx + dx, cz = ccz + dz, k = `${cx},${cz}`
+                if (worldmap && !worldmap?.getBiomeFromTexture(worldmap.caveLayer, cx << 4, cz << 4)) continue
                 let entry = utils.getRadarData(cx, cz, clientLevel)
                 if (!entry) continue
                 let st = this.stateOf(entry, cx, cz, dim)
@@ -2336,12 +2346,15 @@ function main() {
                 const cz = Math.floor(guimap.mouseBlockPosZ / 16)
                 const dim = World.getDimension()
                 let lines = []
-                let entry = utils.getRadarData(cx, cz)
-                if (entry) {
-                    lines = radarTooltip.build(entry, cx, cz, dim)
-                } else {
-                    const vt = visitedStore.getTime(dim, `${cx},${cz}`)
-                    if (vt != null) lines = radarTooltip.buildVisitedOnly(cx, cz, vt)
+                let biome = guimap.getBiomeFromTexture(guimap.caveLayer, cx << 4, cz << 4)
+                if (!(EXCLUDE_UNLOADED_CHUNKS && biome == null)) {
+                    let entry = utils.getRadarData(cx, cz)
+                    if (entry) {
+                        lines = radarTooltip.build(entry, cx, cz, dim)
+                    } else {
+                        const vt = visitedStore.getTime(dim, `${cx},${cz}`)
+                        if (vt != null) lines = radarTooltip.buildVisitedOnly(cx, cz, vt)
+                    }
                 }
                 tipDraw.tooltips = [{ tips: lines }, { x: 20, y: 45, tips: LootrPanel.current() }]
             }
@@ -2422,7 +2435,7 @@ function main() {
                 tick_counter = 0
                 // 读鼠标区块
                 let cx = guimap.mouseBlockPosX >> 4, cz = guimap.mouseBlockPosZ >> 4
-                let key = `${cx},${cz}`, dim = World.getDimension()
+                let key = `${Math.ceil(cx / MOUSE_MOVE_MIN_CHUNK_STEP)},${Math.ceil(cz / MOUSE_MOVE_MIN_CHUNK_STEP)}`, dim = World.getDimension()
                 // ---- 鼠标换区块：重建周边 element ----
                 if (key !== last_key)
                     last_key = key, marker.rebuild(cx, cz, dim)

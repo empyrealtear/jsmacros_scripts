@@ -726,6 +726,10 @@ if (isEnabled()) {
                 if (event.consumed) break
                 b.tick(event)
             }
+            let inv = Player.openInventory()
+            if (inv?.getSlot(37).getCount() > 0) {
+                inv.dropSlot(37, true)
+            }
         })
     })))
 
